@@ -28,6 +28,10 @@ class _Doc:
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
+# Distractors longer than this never enter a task via padding/traps:
+# full papers must not bleed into other tasks' prompt budgets.
+MAX_DISTRACTOR_CHARS = 1800
+
 
 @lru_cache(maxsize=65536)
 def _tokens(text: str) -> frozenset[str]:
@@ -68,15 +72,21 @@ def _coerce_pool_sources(pool: Sequence[object] | None) -> list[_Doc]:
 
 
 def _rank_distractors(
-    candidates: list[_Doc], query: str, exclude_hashes: set[str], limit: int
+    candidates: list[_Doc],
+    query: str,
+    exclude_hashes: set[str],
+    limit: int,
+    max_chars: int = MAX_DISTRACTOR_CHARS,
 ) -> list[_Doc]:
-    """Topically rank candidates by token overlap with the query (deterministic)."""
+    """Topically rank concise candidates by token overlap (deterministic)."""
     if limit <= 0:
         return []
     query_tokens = _tokens(query)
     scored: list[tuple[int, str, _Doc]] = []
     seen: set[str] = set()
     for doc in candidates:
+        if len(doc.text) > max_chars:
+            continue
         text_hash = document_hash(doc.text)
         if text_hash in exclude_hashes or text_hash in seen:
             continue
@@ -264,15 +274,21 @@ def shuffle_and_pad_sources(
     distractor_pool: Sequence[object] | None = None,
     seed: int = 42,
     max_distractors: int = 3,
+    max_distractor_chars: int = MAX_DISTRACTOR_CHARS,
 ) -> ResearchTask:
     """Inject ranked distractors, then deterministically shuffle + renumber.
 
     Supporting and conflicting IDs are remapped to the shuffled order so
-    gold evidence is no longer predictably at [S1].
+    gold evidence is no longer predictably at [S1]. Distractors longer
+    than max_distractor_chars are never injected.
     """
     exclude = {document_hash(doc.text) for doc in _original_docs(task)}
     injected = _rank_distractors(
-        _coerce_pool_sources(distractor_pool), task.query, exclude, max_distractors
+        _coerce_pool_sources(distractor_pool),
+        task.query,
+        exclude,
+        max_distractors,
+        max_chars=max_distractor_chars,
     )
     docs = _original_docs(task) + injected
     random.Random(seed).shuffle(docs)

@@ -24,20 +24,30 @@ from pathlib import Path
 from data.build_splits import DEFAULT_VERDICT_RATIOS, parse_verdict_ratios
 from data.corpora import SUPPORTED_HF_DATASETS, document_hash, load_jsonl_tasks
 from data.trap_builder import (
+    MAX_DISTRACTOR_CHARS,
     make_partial_evidence_case,
     make_synthetic_contradiction_case,
     make_unanswerable_trap,
     shuffle_and_pad_sources,
     synthesize_conflicting_source,
 )
+from kurisu_research.prompts import build_messages
 from kurisu_research.schema import ResearchTask, SourceDoc, Verdict
 
 __all__ = [
     "build_balanced_pool",
     "main",
+    "prompt_token_count",
     "quota_counts",
     "synthesize_conflicting_source",
 ]
+
+
+def prompt_token_count(task: ResearchTask) -> int:
+    """Approx prompt tokens: rendered SYSTEM_PROMPT + user prompt, chars//4."""
+    messages = build_messages(task.query, list(task.sources))
+    rendered = "\n".join(str(m.get("content", "")) for m in messages)
+    return len(rendered) // 4
 
 
 def quota_counts(total: int, ratios: Mapping[str, float]) -> dict[str, float]:
@@ -80,6 +90,7 @@ def build_balanced_pool(
     target_count: int | None = None,
     verdict_ratios: Mapping[str, float] | None = None,
     max_distractors: int = 3,
+    max_prompt_tokens: int = 2800,
 ) -> list[ResearchTask]:
     """Build a verdict-balanced task pool deterministically from raw tasks."""
     ratios = dict(verdict_ratios or DEFAULT_VERDICT_RATIOS)
@@ -90,6 +101,8 @@ def build_balanced_pool(
     total = target_count or len(tasks)
     if total < 1:
         raise ValueError("target_count must be >= 1")
+    if max_prompt_tokens < 1:
+        raise ValueError("max_prompt_tokens must be >= 1")
     quotas = {
         verdict: int(quota)
         for verdict, quota in quota_counts(total, ratios).items()
@@ -105,13 +118,16 @@ def build_balanced_pool(
         if verdict is Verdict.ANSWERED:
             answerable.append(task)
     rng.shuffle(answerable)
-    # Dedupe the pool by content hash: multi-question sources (e.g.
-    # one QASPER paper per question) repeat the same documents many
-    # times, which would otherwise blow up distractor ranking.
+    # Dedupe the pool by content hash and cap it to concise docs:
+    # multi-question sources (e.g. one QASPER paper per question)
+    # repeat documents many times, and long documents must never
+    # bleed into other tasks as distractors.
     distractors: list[SourceDoc] = []
     seen_hashes: set[str] = set()
     for task in pool:
         for source in task.sources:
+            if len(source.text) > MAX_DISTRACTOR_CHARS:
+                continue
             source_hash = document_hash(source.text)
             if source_hash not in seen_hashes:
                 seen_hashes.add(source_hash)
@@ -119,17 +135,32 @@ def build_balanced_pool(
     used_ids: set[str] = set()
     results: list[ResearchTask] = []
 
-    def add(task: ResearchTask, shuffle_seed: int) -> None:
-        shuffled = shuffle_and_pad_sources(
-            task, distractors, seed=shuffle_seed, max_distractors=max_distractors
-        )
-        round_no = 0
-        base_id = shuffled.task_id
-        while shuffled.task_id in used_ids:
-            round_no += 1
-            shuffled.task_id = f"{base_id}-r{round_no}"
-        used_ids.add(shuffled.task_id)
-        results.append(shuffled)
+    def add(task: ResearchTask, shuffle_seed: int) -> bool:
+        """Add task within prompt budget; drop excess distractors first.
+
+        Returns False when the task's required sources alone exceed
+        max_prompt_tokens (caller advances to the next candidate so
+        verdict quotas stay intact).
+        """
+        if prompt_token_count(task) > max_prompt_tokens:
+            return False
+        for n_distractors in range(max_distractors, -1, -1):
+            shuffled = shuffle_and_pad_sources(
+                task,
+                distractors,
+                seed=shuffle_seed,
+                max_distractors=n_distractors,
+            )
+            if prompt_token_count(shuffled) <= max_prompt_tokens:
+                round_no = 0
+                base_id = shuffled.task_id
+                while shuffled.task_id in used_ids:
+                    round_no += 1
+                    shuffled.task_id = f"{base_id}-r{round_no}"
+                used_ids.add(shuffled.task_id)
+                results.append(shuffled)
+                return True
+        return False
 
     def cycle(candidates: list[ResearchTask]):
         round_no = 0
@@ -141,58 +172,74 @@ def build_balanced_pool(
                 round_no += 1
                 rng.shuffle(candidates)
 
+    attempt_limit = max(1000, len(answerable) * 5)
+
     # ANSWERED: native answered first, then re-shuffled/padded copies.
-    needed = quotas["ANSWERED"] - len(native["ANSWERED"])
+    added = 0
     for task in native["ANSWERED"][: quotas["ANSWERED"]]:
-        add(task, seed + len(results))
+        if add(task, seed + len(results)):
+            added += 1
+    needed = quotas["ANSWERED"] - added
+    attempts = 0
     for round_no, task in cycle(answerable):
-        if needed <= 0:
+        if needed <= 0 or attempts >= attempt_limit:
             break
-        add(_copy_with_id(task, task.task_id), seed + 1000 * (round_no + 1) + len(results))
-        needed -= 1
+        attempts += 1
+        if add(
+            _copy_with_id(task, task.task_id),
+            seed + 1000 * (round_no + 1) + len(results),
+        ):
+            needed -= 1
 
     # INSUFFICIENT_EVIDENCE: native traps first, then generated traps.
+    added = 0
     for task in native["INSUFFICIENT_EVIDENCE"][: quotas["INSUFFICIENT_EVIDENCE"]]:
-        add(task, seed + len(results))
-    remaining = quotas["INSUFFICIENT_EVIDENCE"] - min(
-        len(native["INSUFFICIENT_EVIDENCE"]), quotas["INSUFFICIENT_EVIDENCE"]
-    )
+        if add(task, seed + len(results)):
+            added += 1
+    remaining = quotas["INSUFFICIENT_EVIDENCE"] - added
+    attempts = 0
     for round_no, task in cycle(list(answerable)):
-        if remaining <= 0:
+        if remaining <= 0 or attempts >= attempt_limit:
             break
-        trap = make_unanswerable_trap(
-            task, distractors, max_distractors=max(1, max_distractors - 1)
-        )
-        add(trap, seed + 2000 * (round_no + 1) + len(results))
-        remaining -= 1
+        attempts += 1
+        try:
+            trap = make_unanswerable_trap(
+                task, distractors, max_distractors=max(1, max_distractors - 1)
+            )
+        except ValueError:
+            continue
+        if add(trap, seed + 2000 * (round_no + 1) + len(results)):
+            remaining -= 1
 
     # PARTIALLY_ANSWERED: native partials first, then compounds A+B.
+    added = 0
     for task in native["PARTIALLY_ANSWERED"][: quotas["PARTIALLY_ANSWERED"]]:
-        add(task, seed + len(results))
-    remaining = quotas["PARTIALLY_ANSWERED"] - min(
-        len(native["PARTIALLY_ANSWERED"]), quotas["PARTIALLY_ANSWERED"]
-    )
+        if add(task, seed + len(results)):
+            added += 1
+    remaining = quotas["PARTIALLY_ANSWERED"] - added
     if remaining > 0 and len(answerable) < 2:
         raise ValueError("partial-evidence synthesis needs at least 2 answerable tasks")
     partner_cycle = cycle(list(answerable))
+    attempts = 0
     for round_no, task_a in cycle(list(answerable)):
-        if remaining <= 0:
+        if remaining <= 0 or attempts >= attempt_limit:
             break
+        attempts += 1
         _, task_b = next(partner_cycle)
         if task_b.task_id == task_a.task_id:
             task_b = next(task for task in answerable if task.task_id != task_a.task_id)
-        add(
+        if add(
             make_partial_evidence_case(task_a, task_b),
             seed + 3000 * (round_no + 1) + len(results),
-        )
-        remaining -= 1
+        ):
+            remaining -= 1
 
     # CONFLICTING_SOURCES: native pairs first, then synthetic conflicts.
+    added = 0
     for task in native["CONFLICTING_SOURCES"][: quotas["CONFLICTING_SOURCES"]]:
-        add(task, seed + len(results))
-    remaining = quotas["CONFLICTING_SOURCES"] - min(
-        len(native["CONFLICTING_SOURCES"]), quotas["CONFLICTING_SOURCES"]
-    )
+        if add(task, seed + len(results)):
+            added += 1
+    remaining = quotas["CONFLICTING_SOURCES"] - added
     conflict_attempts = 0
     max_conflict_attempts = max(100, len(answerable) * 10)
     for round_no, task in cycle(list(answerable)):
@@ -204,8 +251,8 @@ def build_balanced_pool(
         except ValueError:
             # No gold source in this task carries a flippable fact; skip it.
             continue
-        add(synthetic, seed + 4000 * (round_no + 1) + len(results))
-        remaining -= 1
+        if add(synthetic, seed + 4000 * (round_no + 1) + len(results)):
+            remaining -= 1
 
     if not answerable and quotas["ANSWERED"] > len(native["ANSWERED"]):
         raise ValueError("no ANSWERED (or unlabeled) tasks to balance from")
@@ -246,6 +293,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-distractors", type=int, default=3)
     parser.add_argument(
+        "--max-prompt-tokens",
+        type=int,
+        default=2800,
+        help="Rendered prompt budget (chars//4); oversized candidates are skipped",
+    )
+    parser.add_argument(
         "--verdict-ratios",
         default=None,
         help="e.g. ANSWERED:0.35,PARTIALLY_ANSWERED:0.2,"
@@ -277,6 +330,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_count=args.target_count,
         verdict_ratios=ratios,
         max_distractors=args.max_distractors,
+        max_prompt_tokens=args.max_prompt_tokens,
     )
     breakdown = write_tasks_jsonl(balanced, args.output)
     print(json.dumps({"output": str(args.output), **breakdown}))

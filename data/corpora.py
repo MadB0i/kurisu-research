@@ -50,6 +50,8 @@ _SCIFACT_PARQUET_BASE = (
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _NON_WORD_RE = re.compile(r"[^\w\s]", re.UNICODE)
+_SENTENCE_RE = re.compile(r"[^.!?]+(?:[.!?]+|$)")
+DEFAULT_MAX_DOC_CHARS = 1800
 
 
 def normalize_whitespace(text: str) -> str:
@@ -61,6 +63,93 @@ def normalize_query_text(text: str) -> str:
     """Aggressive query normalization for leakage grouping/hashing."""
     lowered = _NON_WORD_RE.sub(" ", str(text).lower())
     return _WHITESPACE_RE.sub(" ", lowered).strip()
+
+
+def _sentence_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for match in _SENTENCE_RE.finditer(text):
+        segment = match.group(0)
+        stripped = segment.strip()
+        if not stripped:
+            continue
+        start = match.start() + (len(segment) - len(segment.lstrip()))
+        spans.append((start, start + len(stripped)))
+    return spans
+
+
+def truncate_to_sentences(text: str, max_chars: int = DEFAULT_MAX_DOC_CHARS) -> str:
+    """Truncate to complete sentences within max_chars (whitespace-normalized).
+
+    Leading complete sentences are kept whole. If even the first
+    sentence exceeds the cap, fall back to a word-boundary cut.
+    """
+    normalized = normalize_whitespace(text)
+    if len(normalized) <= max_chars:
+        return normalized
+    kept: list[str] = []
+    total = 0
+    for start, end in _sentence_spans(normalized):
+        sentence = normalized[start:end]
+        needed = len(sentence) if not kept else len(sentence) + 1
+        if total + needed > max_chars:
+            break
+        kept.append(sentence)
+        total += needed
+    if kept:
+        return " ".join(kept)
+    cut = normalized.rfind(" ", 0, max_chars + 1)
+    return normalized[: cut if cut > 0 else max_chars].rstrip()
+
+
+def truncate_doc_text(
+    text: str,
+    max_chars: int = DEFAULT_MAX_DOC_CHARS,
+    *,
+    evidence: str | None = None,
+) -> str:
+    """Truncate a doc to max_chars without cutting away gold evidence.
+
+    When an evidence substring is present, keep the complete sentences
+    overlapping it (expanding outward while they fit) instead of
+    simply taking the document prefix.
+    """
+    normalized = normalize_whitespace(text)
+    if len(normalized) <= max_chars:
+        return normalized
+    ev = normalize_whitespace(evidence or "")
+    if not ev or ev not in normalized:
+        return truncate_to_sentences(normalized, max_chars)
+    spans = _sentence_spans(normalized)
+    ev_start = normalized.index(ev)
+    ev_end = ev_start + len(ev)
+    overlapping = [
+        i for i, (s, e) in enumerate(spans) if s < ev_end and e > ev_start
+    ]
+    if not overlapping:
+        return truncate_to_sentences(normalized, max_chars)
+    lo = overlapping[0]
+    hi = overlapping[-1]
+
+    def window(a: int, b: int) -> str:
+        return normalized[spans[a][0] : spans[b][1]]
+
+    if len(window(lo, hi)) > max_chars:
+        # Evidence sentences alone overflow: keep leading evidence sentences.
+        return truncate_to_sentences(window(lo, hi), max_chars)
+    while True:
+        grew = False
+        if lo > 0 and len(window(lo - 1, hi)) <= max_chars:
+            lo -= 1
+            grew = True
+        if hi < len(spans) - 1 and len(window(lo, hi + 1)) <= max_chars:
+            hi += 1
+            grew = True
+        if not grew:
+            return window(lo, hi)
+
+
+# Backwards-friendly alias describing the protected-evidence behavior.
+truncate_preserving_evidence = truncate_doc_text
 
 
 @lru_cache(maxsize=65536)
@@ -410,16 +499,64 @@ def _qasper_tasks(record: Mapping[str, Any], index: int) -> list[ResearchTask]:
                 if candidate.get("unanswerable"):
                     unanswerable = True
                 evidences.extend(candidate.get("evidence") or [])
-        supporting = _evidence_supporting_positions(sources, evidences)
+        # Concise evidence-grounded sources: gold evidence sections
+        # (truncated without losing the evidence) + at most 3 short
+        # context sections, never the whole paper.
+        supporting_positions = [
+            int(p.removeprefix("__pos"))
+            for p in _evidence_supporting_positions(sources, evidences)
+        ]
         answered = bool(sources) and not unanswerable and (bool(evidences) or not entries)
-        if answered and not supporting and sources:
-            supporting = ["__pos1"]
+        raw_sources: list[Any] = []
+        supporting: list[str] = []
+        used_indexes: set[int] = set()
+        for position in supporting_positions:
+            _, title, text = _coerce_source(sources[position - 1])
+            section_evidence = next(
+                (
+                    str(ev)
+                    for ev in evidences
+                    if normalize_query_text(str(ev)) in normalize_query_text(text)
+                ),
+                None,
+            )
+            raw_sources.append(
+                {
+                    "title": title,
+                    "text": truncate_doc_text(
+                        text, DEFAULT_MAX_DOC_CHARS, evidence=section_evidence
+                    ),
+                }
+            )
+            supporting.append(f"__pos{len(raw_sources)}")
+            used_indexes.add(position)
+        if supporting_positions:
+            context_indexes = sorted(
+                (i for i in range(1, len(sources) + 1) if i not in used_indexes),
+                key=lambda i: (
+                    min(abs(i - p) for p in supporting_positions),
+                    len(_coerce_source(sources[i - 1])[2]),
+                ),
+            )
+        else:
+            context_indexes = sorted(
+                (i for i in range(1, len(sources) + 1) if i not in used_indexes),
+                key=lambda i: len(_coerce_source(sources[i - 1])[2]),
+            )
+        for position in context_indexes[:3]:
+            _, title, text = _coerce_source(sources[position - 1])
+            raw_sources.append(
+                {
+                    "title": title,
+                    "text": truncate_doc_text(text, DEFAULT_MAX_DOC_CHARS),
+                }
+            )
         tasks.append(
             _build_task(
                 task_id=question_ids[qi] if qi < len(question_ids) and question_ids[qi]
                 else f"{paper_id}-{qi}",
                 query=question,
-                raw_sources=sources,
+                raw_sources=raw_sources,
                 expected_verdict=(
                     Verdict.ANSWERED if answered else Verdict.INSUFFICIENT_EVIDENCE
                 ),

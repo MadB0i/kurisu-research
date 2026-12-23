@@ -2,6 +2,7 @@
 
 import json
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -15,9 +16,13 @@ from data.corpora import (
     load_jsonl_tasks,
     normalize_whitespace,
     query_hash,
+    truncate_doc_text,
+    truncate_to_sentences,
 )
 from data.distill_sft import UrllibChatClient, distill_tasks
 from data.distill_sft import main as distill_main
+from data.prepare_corpus import build_balanced_pool, prompt_token_count
+from data.prepare_corpus import build_parser as prepare_parser
 from data.trap_builder import (
     make_contradiction_case,
     make_partial_evidence_case,
@@ -130,6 +135,64 @@ def test_hf_converters_offline_squad_v2_and_hotpot():
     assert hotpot.expected_verdict is Verdict.ANSWERED
 
 
+def test_truncate_helpers_preserve_sentences_and_evidence():
+    sentence = "Alpha beta gamma delta epsilon zeta eta theta."
+    text = " ".join([sentence] * 200)
+    truncated = truncate_to_sentences(text, max_chars=1800)
+    assert len(truncated) <= 1800
+    assert truncated.endswith(".")
+    assert text.startswith(truncated)
+
+    evidence = "The seed lexicon consists of positive predicates."
+    long_text = " ".join([sentence] * 100) + " " + evidence + " " + " ".join(
+        [sentence] * 100
+    )
+    protected = truncate_doc_text(long_text, max_chars=1800, evidence=evidence)
+    assert len(protected) <= 1800
+    assert evidence in protected
+
+
+def test_qasper_converter_builds_concise_evidence_sources():
+    filler = " ".join(["Filler sentence about unrelated background material."] * 80)
+    evidence = "The seed lexicon consists of positive and negative predicates."
+    record = {
+        "id": "paper-1",
+        "title": "A Paper",
+        "abstract": filler,
+        "full_text": {
+            "section_name": ["Introduction", "Methods", "Results", "Appendix"],
+            "paragraphs": [[filler], [filler + " " + evidence], [filler], [filler]],
+        },
+        "qas": {
+            "question": ["What does the seed lexicon consist of?"],
+            "question_id": ["q-1"],
+            "answers": [
+                [
+                    {
+                        "answer": [
+                            {
+                                "unanswerable": False,
+                                "evidence": [evidence],
+                                "extractive_spans": [],
+                                "yes_no": None,
+                                "free_form_answer": "predicates",
+                            }
+                        ]
+                    }
+                ]
+            ],
+        },
+    }
+    task = hf_record_to_task("qasper", record)
+    assert task.expected_verdict is Verdict.ANSWERED
+    assert 1 <= len(task.sources) <= 4
+    assert all(len(s.text) <= 1800 for s in task.sources)
+    supporting_texts = [
+        s.text for s in task.sources if s.id in task.supporting_source_ids
+    ]
+    assert supporting_texts and evidence in supporting_texts[0]
+
+
 # ------------------------------------------------------------ trap builder
 
 
@@ -211,6 +274,55 @@ def test_contradiction_ids_survive_shuffle_and_padding():
     ]
     assert {sid_a, sid_b} <= set(shuffled.supporting_source_ids)
     assert len(shuffled.sources) == 4
+
+
+def test_distractor_pool_excludes_overlong_documents():
+    task = make_task(texts=["The trial reported a cure rate of 82 percent."])
+    long_doc = "Cure rate background. " + ("Filler about hospitals. " * 300)
+    assert len(long_doc) > 1800
+    short_doc = "A short note about cure rate measurement methods."
+    shuffled = shuffle_and_pad_sources(
+        task, [long_doc, short_doc], seed=3, max_distractors=2
+    )
+    texts = [s.text for s in shuffled.sources]
+    assert long_doc not in texts
+    assert short_doc in texts
+
+
+def test_prepare_corpus_enforces_max_prompt_tokens_and_parser_default():
+    args = prepare_parser().parse_args([])
+    assert args.max_prompt_tokens == 2800
+
+    huge_sentence = " ".join(["Huge document sentence with many words inside it."] * 300)
+    tasks = [
+        make_task(
+            task_id=f"small-{i}",
+            query=f"What value was reported for case {i}?",
+            texts=[f"Case {i} reported a value of {10 + i} units in the survey."],
+        )
+        for i in range(8)
+    ] + [
+        make_task(
+            task_id=f"huge-{i}",
+            query=f"What huge value was reported for case {i}?",
+            texts=[huge_sentence],
+        )
+        for i in range(3)
+    ]
+    balanced = build_balanced_pool(
+        tasks, seed=42, target_count=20, max_prompt_tokens=2800
+    )
+    assert len(balanced) == 20
+    assert all(prompt_token_count(t) <= 2800 for t in balanced)
+    counts = Counter(t.expected_verdict.value for t in balanced)
+    assert counts == Counter(
+        {
+            "ANSWERED": 7,
+            "PARTIALLY_ANSWERED": 4,
+            "CONFLICTING_SOURCES": 5,
+            "INSUFFICIENT_EVIDENCE": 4,
+        }
+    )
 
 
 # ------------------------------------------------------------- distillation
