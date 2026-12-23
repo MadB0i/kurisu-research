@@ -1,15 +1,23 @@
 """Benchmark runner + comparator tests (mocked client, fully offline)."""
 
+import contextlib
 import json
+import sys
+import types
 import urllib.request
 from pathlib import Path
 
 import pytest
 
+import eval.run_benchmark as benchmark_module
 from eval.compare_runs import compare_runs
 from eval.compare_runs import main as compare_main
 from eval.run_benchmark import (
+    HFTransformersClient,
     UrllibBenchmarkClient,
+    build_parser,
+    create_hf_client,
+    generation_kwargs,
     run_benchmark,
 )
 from eval.run_benchmark import (
@@ -255,4 +263,249 @@ def test_benchmark_cli_with_injected_client(tmp_path):
     )
     assert code == 0
     summary = json.loads((tmp_path / "out" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["strict_pass_rate"] == 1.0
+
+
+# --------------------------------------------------------------- HF backend
+
+
+class FakeTensor(list):
+    @property
+    def shape(self):
+        return (1, len(self))
+
+    def to(self, device):
+        self.device = device
+        return self
+
+
+class FakeTokenizer:
+    pad_token = "<pad>"
+    pad_token_id = 0
+    eos_token_id = 1
+
+    def __init__(self):
+        self.saw_enable_thinking = False
+        self.template_calls: list[dict] = []
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
+        self.template_calls.append(kwargs)
+        if "enable_thinking" in kwargs:
+            self.saw_enable_thinking = True
+            raise TypeError("unexpected keyword argument 'enable_thinking'")
+        return "PROMPT"
+
+    def __call__(self, text, return_tensors="pt"):
+        assert text == "PROMPT"
+        return {
+            "input_ids": FakeTensor([10, 11, 12]),
+            "attention_mask": FakeTensor([1, 1, 1]),
+        }
+
+    def decode(self, token_ids, skip_special_tokens=True):
+        return "ANSWER" if list(token_ids) == [20, 21] else "PROMPT-LEAK"
+
+
+class FakeModel:
+    def __init__(self):
+        self.generate_kwargs: dict | None = None
+
+    def generate(self, **kwargs):
+        self.generate_kwargs = kwargs
+        return [[10, 11, 12, 20, 21]]
+
+
+def _fake_torch_module():
+    module = types.ModuleType("torch")
+    module.float16 = "fp16"
+    module.bfloat16 = "bf16"
+    module.float32 = "fp32"
+    module.no_grad = contextlib.nullcontext
+    module.cuda = types.SimpleNamespace(is_available=lambda: False)
+    return module
+
+
+def _hf_client(tokenizer=None, model=None):
+    return HFTransformersClient(
+        "fake-model",
+        tokenizer=tokenizer or FakeTokenizer(),
+        model=model or FakeModel(),
+        disable_thinking=True,
+        device="cpu",
+        torch_module=_fake_torch_module(),
+    )
+
+
+def test_hf_backend_argument_parsing_defaults_and_explicit():
+    defaults = build_parser().parse_args(["--input", "tasks.jsonl"])
+    assert defaults.backend == "openai"
+    assert defaults.adapter_dir is None
+    assert defaults.load_in_4bit is False
+    assert defaults.dtype == "float16"
+    assert defaults.disable_thinking is True
+
+    explicit = build_parser().parse_args(
+        [
+            "--input", "tasks.jsonl", "--backend", "hf",
+            "--adapter-dir", "adapters/grpo", "--load-in-4bit",
+            "--dtype", "bfloat16", "--no-disable-thinking",
+            "--concurrency", "4",
+        ]
+    )
+    assert explicit.backend == "hf"
+    assert explicit.adapter_dir == "adapters/grpo"
+    assert explicit.load_in_4bit is True
+    assert explicit.dtype == "bfloat16"
+    assert explicit.disable_thinking is False
+
+
+def test_hf_generation_kwargs_greedy_vs_sampling():
+    greedy = generation_kwargs(0.0, 128, pad_token_id=0)
+    assert greedy["do_sample"] is False
+    assert "temperature" not in greedy
+    assert greedy["max_new_tokens"] == 128
+    sampled = generation_kwargs(0.7, 64, pad_token_id=0)
+    assert sampled["do_sample"] is True
+    assert sampled["temperature"] == 0.7
+
+
+def test_hf_client_fallback_and_decodes_only_new_tokens():
+    tokenizer, model = FakeTokenizer(), FakeModel()
+    client = _hf_client(tokenizer, model)
+    messages = [{"role": "user", "content": "hi"}]
+    output = client.complete(messages, temperature=0.0, max_tokens=32)
+    assert output == "ANSWER"
+    assert tokenizer.saw_enable_thinking is True
+    assert tokenizer.template_calls[-1] == {}
+    assert model.generate_kwargs is not None
+    assert model.generate_kwargs["do_sample"] is False
+    assert model.generate_kwargs["max_new_tokens"] == 32
+
+
+def test_hf_client_sampling_kwargs():
+    model = FakeModel()
+    client = _hf_client(model=model)
+    assert client.complete([{"role": "user", "content": "hi"}], temperature=0.7) == "ANSWER"
+    assert model.generate_kwargs is not None
+    assert model.generate_kwargs["do_sample"] is True
+    assert model.generate_kwargs["temperature"] == 0.7
+
+
+def test_create_hf_client_lazy_factory_with_mocked_modules(monkeypatch):
+    calls: dict[str, object] = {}
+
+    class FakeAutoTokenizer:
+        @classmethod
+        def from_pretrained(cls, model_id, **kwargs):
+            calls["tokenizer_model"] = model_id
+            return FakeTokenizer()
+
+    class FakeAutoModel:
+        @classmethod
+        def from_pretrained(cls, model_id, **kwargs):
+            calls["model_id"] = model_id
+            calls["model_kwargs"] = kwargs
+            return FakeModel()
+
+    class FakeBitsAndBytesConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class WrappedModel(FakeModel):
+        def __init__(self, inner, adapter):
+            self.inner = inner
+            self.adapter = adapter
+
+        def generate(self, **kwargs):
+            return self.inner.generate(**kwargs)
+
+    class FakePeftModel:
+        @classmethod
+        def from_pretrained(cls, model, adapter):
+            calls["peft_adapter"] = adapter
+            return WrappedModel(model, adapter)
+
+        def eval(self):
+            pass
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoTokenizer = FakeAutoTokenizer
+    fake_transformers.AutoModelForCausalLM = FakeAutoModel
+    fake_transformers.BitsAndBytesConfig = FakeBitsAndBytesConfig
+    fake_peft = types.ModuleType("peft")
+    fake_peft.PeftModel = FakePeftModel
+    monkeypatch.setitem(sys.modules, "torch", _fake_torch_module())
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+    client = create_hf_client(
+        "base-model", adapter_dir="adapter-x", load_in_4bit=True, dtype="float16"
+    )
+    assert calls["tokenizer_model"] == "base-model"
+    assert calls["model_id"] == "base-model"
+    assert calls["peft_adapter"] == "adapter-x"
+    quant = calls["model_kwargs"]["quantization_config"]  # type: ignore[index]
+    assert quant.kwargs["load_in_4bit"] is True
+    assert quant.kwargs["bnb_4bit_quant_type"] == "nf4"
+    assert isinstance(client.model, WrappedModel)
+    assert client.complete([{"role": "user", "content": "hi"}]) == "ANSWER"
+
+
+def test_benchmark_main_hf_forces_concurrency_one(tmp_path, monkeypatch):
+    task = _answered_tasks()[0]
+    input_path = tmp_path / "tasks.jsonl"
+    input_path.write_text(
+        json.dumps(task.model_dump(mode="json")) + "\n", encoding="utf-8"
+    )
+    captured: dict[str, object] = {}
+
+    def fake_run(tasks, client, out_dir, **kwargs):
+        captured.update(kwargs)
+        return {"total": len(tasks), "overall_reward": 1.0, "strict_pass_rate": 1.0}
+
+    monkeypatch.setattr(benchmark_module, "run_benchmark", fake_run)
+    code = benchmark_main(
+        [
+            "--input", str(input_path), "--out-dir", str(tmp_path / "out"),
+            "--backend", "hf", "--adapter-dir", "adapters/x",
+            "--load-in-4bit", "--dtype", "bfloat16", "--concurrency", "4",
+        ],
+        client=FakeClient([perfect_output(task)]),
+    )
+    assert code == 0
+    assert captured["concurrency"] == 1
+    assert captured["backend"] == "hf"
+    assert captured["adapter_dir"] == "adapters/x"
+
+
+def test_benchmark_main_hf_builds_client_via_factory(tmp_path, monkeypatch):
+    task = _answered_tasks()[0]
+    input_path = tmp_path / "tasks.jsonl"
+    input_path.write_text(
+        json.dumps(task.model_dump(mode="json")) + "\n", encoding="utf-8"
+    )
+    factory_calls: dict[str, object] = {}
+
+    def fake_factory(model_id, **kwargs):
+        factory_calls["model_id"] = model_id
+        factory_calls.update(kwargs)
+        return FakeClient([perfect_output(task)])
+
+    monkeypatch.setattr(benchmark_module, "create_hf_client", fake_factory)
+    out_dir = tmp_path / "hf-out"
+    code = benchmark_main(
+        [
+            "--input", str(input_path), "--out-dir", str(out_dir),
+            "--backend", "hf", "--model", "Qwen/Qwen3.5-4B",
+            "--adapter-dir", "adapters/grpo", "--load-in-4bit",
+            "--dtype", "float16", "--concurrency", "4",
+        ]
+    )
+    assert code == 0
+    assert factory_calls["model_id"] == "Qwen/Qwen3.5-4B"
+    assert factory_calls["adapter_dir"] == "adapters/grpo"
+    assert factory_calls["load_in_4bit"] is True
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["backend"] == "hf"
+    assert summary["adapter_dir"] == "adapters/grpo"
     assert summary["strict_pass_rate"] == 1.0
