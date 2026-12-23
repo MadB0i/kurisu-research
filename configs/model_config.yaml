@@ -1,0 +1,21 @@
+# Default local generation configuration for Kurisu-4B-Research.
+# Inference backends (Ollama / Transformers) are intentionally not wired up in Phase 1.
+model:
+  name: "Qwen/Qwen3.5-4B"
+  fallback: "Qwen/Qwen3-4B"
+  revision: null
+
+generation:
+  context_length: 32768
+  max_new_tokens: 2048
+  temperature: 0.0
+  top_p: 0.9
+  top_k: 40
+  repetition_penalty: 1.0
+
+prompts:
+  system_prompt_path: "kurisu_research/prompts.py"
+
+runtime:
+  device: "cpu"
+  dtype: "float32"
