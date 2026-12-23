@@ -132,6 +132,34 @@ GPU libraries (`torch`, `unsloth`, `trl`, `transformers`, `peft`) are
 optional (`.[train]`) and lazy-imported only inside full training/export
 runs; config checks and `--dry-run` work on CPU with no network.
 
+## Phase 4: gold suite, local CLI, demo, HF cards
+
+```bash
+# 40-case adversarial gold suite (10 per verdict, 8 per domain)
+python -m eval.run_benchmark --input eval/gold_cases.jsonl \
+  --model kurisu-4b-research --out-dir runs/gold
+
+# Local CLI with live citation/quote verification (needs a local server)
+ollama pull kurisu-4b-research  # or: ollama create kurisu-4b-research -f packaging/Modelfile
+kurisu-research --query "What do the sources say?" --sources notes.txt paper.md
+kurisu-research --query "Q?" --source-text "Inline evidence." --json
+
+# Gradio HF Space demo (optional extra; CPU tests need no gradio)
+pip install -e ".[app]"
+python app/gradio_app.py
+
+# Render HF cards from real audit/benchmark JSON artifacts
+python -m packaging.render_cards --dataset-audit data/audit_report.json \
+  --benchmark-runs base=runs/base/summary.json sft=runs/sft/summary.json \
+  --out-dir packaging
+```
+
+End-to-end: prepare corpus → distill (verifier-gated) → zero-leakage
+splits → audit → SFT → GRPO → GGUF/Ollama → benchmark on
+`eval/gold_cases.jsonl` → compare runs → render cards. The Kaggle
+notebook at `notebooks/kurisu_4b_kaggle.ipynb` automates the training
+half of this flow. `gradio`/`huggingface_hub` stay optional/lazy.
+
 ## Run
 
 Requires Python 3.10+. Runtime deps: `pydantic`, `PyYAML`.

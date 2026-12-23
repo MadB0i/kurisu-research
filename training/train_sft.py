@@ -233,6 +233,9 @@ def _train_with_trl(model, tokenizer, config, train_records, val_records, output
     except Exception:  # noqa: BLE001, S110 - tokenizer variants differ
         pass
     tokenizer.save_pretrained(str(adapter_dir))
+    from training.sanitize import sanitize_tokenizer_config
+
+    sanitize_tokenizer_config(adapter_dir)
     return adapter_dir
 
 

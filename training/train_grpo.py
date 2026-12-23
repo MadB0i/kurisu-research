@@ -163,6 +163,9 @@ def run_grpo_training(
     adapter_dir = output_dir / "adapter"
     model.save_pretrained(str(adapter_dir))
     tokenizer.save_pretrained(str(adapter_dir))
+    from training.sanitize import sanitize_tokenizer_config
+
+    sanitize_tokenizer_config(adapter_dir)
     return adapter_dir
 
 

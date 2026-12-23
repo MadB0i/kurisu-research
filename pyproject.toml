@@ -14,6 +14,9 @@ dependencies = [
     "PyYAML>=6.0",
 ]
 
+[project.scripts]
+kurisu-research = "kurisu_research.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
@@ -32,9 +35,12 @@ train = [
     "accelerate",
     "bitsandbytes; sys_platform != 'darwin'",
 ]
+app = [
+    "gradio>=4.44",
+]
 
 [tool.hatch.build.targets.wheel]
-packages = ["kurisu_research", "eval", "data", "training"]
+packages = ["kurisu_research", "eval", "data", "training", "packaging"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

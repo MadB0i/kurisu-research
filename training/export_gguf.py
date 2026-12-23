@@ -92,6 +92,9 @@ def export_gguf(
     adapter_dir = Path(adapter_dir)
     if not adapter_dir.exists():
         raise FileNotFoundError(f"adapter dir not found: {adapter_dir}")
+    from training.sanitize import sanitize_tokenizer_config
+
+    sanitize_tokenizer_config(adapter_dir)
     outputs = planned_outputs(output_dir, quants, model_name)
     if converter_cmd is None:
         raise RuntimeError(
