@@ -1,0 +1,455 @@
+"""Benchmark runner: OpenAI-compatible client + deterministic verifier.
+
+Usage:
+    python -m eval.run_benchmark --input eval/seed_cases.jsonl \
+        --model <model> --base-url http://localhost:11434/v1 \
+        --out-dir runs/base --resume --concurrency 4 \
+        --temperature 0.0 --max-tokens 1024 --strip-think
+
+Writes predictions.jsonl, summary.json, and summary.md. Every
+prediction is scored with eval.verifier.compute_reward (no judge).
+The HTTP client is stdlib urllib and cleanly injectable for tests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Protocol
+
+from eval.parser import parse_output
+from eval.verifier import compute_reward, load_tasks
+from kurisu_research.prompts import build_messages
+from kurisu_research.schema import ResearchTask, Verdict, VerificationReport
+
+SUBSCORES = (
+    "format_compliance",
+    "citation_validity",
+    "quote_grounding",
+    "verdict_accuracy",
+    "contradiction_recall",
+    "claim_citation_coverage",
+)
+
+
+class BenchmarkClient(Protocol):
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+    ) -> str:
+        """Return the assistant completion for these chat messages."""
+        ...
+
+
+class UrllibBenchmarkClient:
+    """Minimal OpenAI-compatible chat client over stdlib urllib (no SDK)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str = "",
+        model: str = "benchmark-model",
+        timeout: float = 300.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.timeout = timeout
+
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+    ) -> str:
+        payload = json.dumps(
+            {
+                "model": self.model,
+                "messages": [dict(m) for m in messages],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}),
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"model HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise RuntimeError(f"model request failed: {exc}") from exc
+        try:
+            return str(body["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError(f"unexpected model response shape: {body!r:.500}") from exc
+
+
+_THINK_RE = re.compile(r"^\s*<think>(.*?)</think>\s*", re.IGNORECASE | re.DOTALL)
+
+
+def strip_think_blocks(text: str) -> tuple[str, int, bool]:
+    """Strip leading closed <think> blocks.
+
+    Returns (text, think_chars_removed, unclosed). An unclosed leading
+    <think> block is left untouched (never silently dropped).
+    """
+    remaining = text
+    removed = 0
+    while True:
+        match = _THINK_RE.match(remaining)
+        if match:
+            removed += len(match.group(0))
+            remaining = remaining[match.end() :]
+            continue
+        stripped = remaining.lstrip()
+        unclosed = stripped.lower().startswith("<think>") and "</think>" not in stripped.lower()
+        return remaining, removed, unclosed
+
+
+def _call_client(client, messages, *, temperature, max_tokens) -> str:
+    complete = getattr(client, "complete", None)
+    if callable(complete):
+        return str(complete(messages, temperature=temperature, max_tokens=max_tokens))
+    return str(client(messages, temperature=temperature, max_tokens=max_tokens))
+
+
+def _percentile(values: Sequence[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return float(ordered[0])
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    low = int(rank)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (rank - low) * (ordered[high] - ordered[low])
+
+
+def _evaluate_task(
+    task: ResearchTask,
+    client,
+    *,
+    model: str,
+    temperature: float,
+    max_tokens: int,
+    strip_think: bool,
+) -> dict[str, object]:
+    messages = build_messages(task.query, list(task.sources))
+    started = time.perf_counter()
+    error: str | None = None
+    raw_output = ""
+    try:
+        raw_output = _call_client(
+            client, messages, temperature=temperature, max_tokens=max_tokens
+        )
+    except Exception as exc:  # noqa: BLE001 - record and score as failure
+        error = str(exc)
+    latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+    if strip_think:
+        scored_output, think_chars, think_unclosed = strip_think_blocks(raw_output)
+    else:
+        _, _, think_unclosed = strip_think_blocks(raw_output)
+        scored_output, think_chars = raw_output, 0
+    report: VerificationReport = compute_reward(scored_output, task)
+    predicted = parse_output(scored_output).verdict
+    return {
+        "task_id": task.task_id,
+        "expected_verdict": task.expected_verdict.value if task.expected_verdict else None,
+        "predicted_verdict": predicted.value if predicted is not None else "INVALID",
+        "passed": report.passed,
+        "reward": report.reward,
+        "overall_score": report.overall_score,
+        "scores": report.scores,
+        "failures": report.failures,
+        "latency_ms": latency_ms,
+        "error": error,
+        "output": scored_output,
+        "raw_output": raw_output,
+        "metadata": {
+            "model": model,
+            "strip_think": strip_think,
+            "think_chars": think_chars,
+            "think_unclosed": think_unclosed,
+        },
+    }
+
+
+def summarize_records(records: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """Compute the benchmark summary dict from prediction records."""
+    total = len(records)
+
+    def _float(record: Mapping[str, object], key: str) -> float:
+        value = record.get(key)
+        return float(value) if isinstance(value, int | float) else 0.0
+
+    def _score(record: Mapping[str, object], name: str) -> float:
+        scores = record.get("scores")
+        if isinstance(scores, Mapping) and isinstance(scores.get(name), int | float):
+            return float(scores[name])
+        raw = record.get(name)
+        return float(raw) if isinstance(raw, int | float) else 0.0
+
+    subscore_means = {
+        name: round(sum(_score(r, name) for r in records) / total, 6) if total else 0.0
+        for name in SUBSCORES
+    }
+    latencies = [_float(r, "latency_ms") for r in records]
+    confusion: dict[str, dict[str, int]] = {
+        verdict.value: {} for verdict in Verdict
+    }
+    per_verdict_total: Counter[str] = Counter()
+    per_verdict_correct: Counter[str] = Counter()
+    for record in records:
+        expected = str(record.get("expected_verdict") or "UNKNOWN")
+        predicted = str(record.get("predicted_verdict") or "INVALID")
+        if expected not in confusion:
+            confusion[expected] = {}
+        confusion[expected][predicted] = confusion[expected].get(predicted, 0) + 1
+        per_verdict_total[expected] += 1
+        if expected == predicted:
+            per_verdict_correct[expected] += 1
+    per_verdict = {
+        verdict.value: {
+            "total": per_verdict_total[verdict.value],
+            "accuracy": round(
+                per_verdict_correct[verdict.value] / per_verdict_total[verdict.value], 6
+            )
+            if per_verdict_total[verdict.value]
+            else 0.0,
+        }
+        for verdict in Verdict
+    }
+    trap_total = per_verdict_total[Verdict.INSUFFICIENT_EVIDENCE.value]
+    trap_hits = confusion.get(Verdict.INSUFFICIENT_EVIDENCE.value, {})
+    answered_total = per_verdict_total[Verdict.ANSWERED.value]
+    mean_reward = round(sum(_float(r, "reward") for r in records) / total, 6) if total else 0.0
+    pass_rate = (
+        round(sum(1 for r in records if r.get("passed") is True) / total, 6) if total else 0.0
+    )
+    return {
+        "total": total,
+        "overall_reward": mean_reward,
+        "mean_reward": mean_reward,
+        "pass_rate": pass_rate,
+        "strict_pass_rate": pass_rate,
+        "subscore_means": subscore_means,
+        "per_verdict": per_verdict,
+        "confusion_matrix": confusion,
+        "trap_hallucination_rate": round(
+            (
+                trap_hits.get(Verdict.ANSWERED.value, 0)
+                + trap_hits.get(Verdict.PARTIALLY_ANSWERED.value, 0)
+            )
+            / trap_total,
+            6,
+        )
+        if trap_total
+        else 0.0,
+        "false_abstention_rate": round(
+            confusion.get(Verdict.ANSWERED.value, {}).get(
+                Verdict.INSUFFICIENT_EVIDENCE.value, 0
+            )
+            / answered_total,
+            6,
+        )
+        if answered_total
+        else 0.0,
+        "fabricated_citation_rate": round(
+            sum(1 for r in records if _score(r, "citation_validity") < 1.0) / total, 6
+        )
+        if total
+        else 0.0,
+        "unverified_quote_rate": round(
+            sum(1 for r in records if _score(r, "quote_grounding") < 1.0) / total, 6
+        )
+        if total
+        else 0.0,
+        "mean_latency_ms": round(sum(latencies) / total, 3) if total else 0.0,
+        "p95_latency_ms": round(_percentile(latencies, 95), 3) if total else 0.0,
+        "error_count": sum(1 for r in records if r.get("error")),
+    }
+
+
+def _summary_markdown(summary: Mapping[str, object]) -> str:
+    lines = [
+        "# Benchmark summary",
+        "",
+        f"- Total: {summary['total']}",
+        f"- Overall reward: {summary['overall_reward']:.6f}",
+        f"- Strict pass rate: {summary['strict_pass_rate']:.6f}",
+        f"- Trap hallucination rate: {summary['trap_hallucination_rate']:.6f}",
+        f"- False abstention rate: {summary['false_abstention_rate']:.6f}",
+        f"- Fabricated citation rate: {summary['fabricated_citation_rate']:.6f}",
+        f"- Unverified quote rate: {summary['unverified_quote_rate']:.6f}",
+        f"- Mean latency (ms): {summary['mean_latency_ms']:.3f}",
+        f"- p95 latency (ms): {summary['p95_latency_ms']:.3f}",
+        f"- Errors: {summary['error_count']}",
+        "",
+        "## Sub-scores",
+        "",
+        "| Sub-score | Mean |",
+        "|---|---|",
+    ]
+    subscores = summary["subscore_means"]
+    assert isinstance(subscores, Mapping)
+    for name in SUBSCORES:
+        lines.append(f"| {name} | {float(subscores[name]):.6f} |")
+    lines += ["", "## Per-verdict accuracy", "", "| Expected | Total | Accuracy |", "|---|---|---|"]
+    per_verdict = summary["per_verdict"]
+    assert isinstance(per_verdict, Mapping)
+    for verdict in Verdict:
+        entry = per_verdict[verdict.value]
+        assert isinstance(entry, Mapping)
+        lines.append(f"| {verdict.value} | {entry['total']} | {float(entry['accuracy']):.6f} |")
+    lines += [
+        "",
+        "## Confusion matrix (expected x predicted)",
+        "",
+        "| Expected | Predicted | Count |",
+        "|---|---|---|",
+    ]
+    confusion = summary["confusion_matrix"]
+    assert isinstance(confusion, Mapping)
+    for expected in sorted(confusion):
+        row = confusion[expected]
+        assert isinstance(row, Mapping)
+        for predicted in sorted(row):
+            lines.append(f"| {expected} | {predicted} | {row[predicted]} |")
+    return "\n".join(lines) + "\n"
+
+
+def _read_predictions(path: Path) -> list[dict[str, object]]:
+    if not path.exists():
+        return []
+    records: list[dict[str, object]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            records.append(json.loads(line))
+    return records
+
+
+def run_benchmark(
+    tasks: Sequence[ResearchTask],
+    client,
+    out_dir: str | Path,
+    *,
+    model: str = "",
+    resume: bool = False,
+    concurrency: int = 1,
+    temperature: float = 0.0,
+    max_tokens: int = 1024,
+    strip_think: bool = False,
+) -> dict[str, object]:
+    """Evaluate tasks with a chat client; write predictions + summaries."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    predictions_path = out_dir / "predictions.jsonl"
+    done: dict[str, dict[str, object]] = {}
+    if resume:
+        done = {
+            str(r["task_id"]): r for r in _read_predictions(predictions_path) if r.get("task_id")
+        }
+    pending = [task for task in tasks if task.task_id not in done]
+    kwargs = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "strip_think": strip_think,
+    }
+    mode = "a" if resume and predictions_path.exists() else "w"
+    with predictions_path.open(mode, encoding="utf-8") as handle:
+
+        def emit(record: dict[str, object]) -> None:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.flush()
+
+        if concurrency and concurrency > 1 and pending:
+            with ThreadPoolExecutor(max_workers=concurrency) as executor:
+                futures = {
+                    executor.submit(_evaluate_task, task, client, **kwargs): task
+                    for task in pending
+                }
+                for future in as_completed(futures):
+                    emit(future.result())
+        else:
+            for task in pending:
+                emit(_evaluate_task(task, client, **kwargs))
+
+    records = _read_predictions(predictions_path)
+    summary = summarize_records(records)
+    summary["model"] = model
+    (out_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    (out_dir / "summary.md").write_text(_summary_markdown(summary), encoding="utf-8")
+    return summary
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="eval.run_benchmark",
+        description="Score a model on ResearchTasks with the deterministic verifier.",
+    )
+    parser.add_argument("--input", required=True, help="ResearchTask JSONL")
+    parser.add_argument("--model", default="benchmark-model")
+    parser.add_argument("--base-url", default="http://localhost:11434/v1")
+    parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
+    parser.add_argument("--out-dir", default="benchmark_out")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--strip-think", action="store_true")
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    client=None,
+) -> int:
+    args = build_parser().parse_args(argv)
+    if args.concurrency < 1:
+        raise SystemExit("--concurrency must be >= 1")
+    if client is None:
+        api_key = os.environ.get(args.api_key_env, "") if args.api_key_env else ""
+        client = UrllibBenchmarkClient(args.base_url, api_key=api_key, model=args.model)
+    tasks = load_tasks(args.input)
+    summary = run_benchmark(
+        tasks,
+        client,
+        args.out_dir,
+        model=args.model,
+        resume=args.resume,
+        concurrency=args.concurrency,
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+        strip_think=args.strip_think,
+    )
+    print(json.dumps({k: summary[k] for k in ("total", "overall_reward", "strict_pass_rate")}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

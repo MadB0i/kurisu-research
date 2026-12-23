@@ -283,3 +283,141 @@ def shuffle_and_pad_sources(
         mode=task.mode,
         extra_tags=("shuffled",),
     )
+
+
+_NUMBER_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
+_MONTHS = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+]
+_ANTONYMS: tuple[tuple[str, str], ...] = (
+    ("increase", "decrease"),
+    ("increased", "decreased"),
+    ("above", "below"),
+    ("before", "after"),
+    ("more", "less"),
+    ("approved", "rejected"),
+    ("effective", "ineffective"),
+    ("safe", "unsafe"),
+    ("open", "closed"),
+)
+
+
+def _perturb_number(token: str, rng: random.Random) -> str:
+    is_decimal = "." in token
+    plain = token.replace(",", "")
+    value = float(plain)
+    if not is_decimal and 1900 <= value <= 2099:
+        delta = rng.choice([d for d in range(-7, 8) if d != 0])
+        return str(int(value) + delta)
+    if value == 0:
+        return "10" if is_decimal else "1"
+    if is_decimal:
+        decimals = len(token.split(".", 1)[1])
+        factor = rng.choice([0.5, 1.5, 2.0])
+        return f"{value * factor:.{decimals}f}"
+    delta = max(1, round(abs(value) * rng.choice([0.2, 0.25, 0.5])))
+    direction = rng.choice([-1, 1])
+    result = int(value) + direction * delta
+    if result < 0:
+        result = int(value) + delta
+    if "," in token:
+        return f"{result:,}"
+    return str(result)
+
+
+def _flip_polarity(text: str) -> str | None:
+    lowered = text.lower()
+    for positive, negative in [
+        (" is not ", " is "),
+        (" are not ", " are "),
+        (" was not ", " was "),
+        (" were not ", " were "),
+        (" does not ", " does "),
+        (" do not ", " do "),
+    ]:
+        idx = lowered.find(positive)
+        if idx != -1:
+            return text[:idx] + negative + text[idx + len(positive) :]
+    for positive, negative in [
+        (" is ", " is not "),
+        (" are ", " are not "),
+        (" was ", " was not "),
+        (" were ", " were not "),
+    ]:
+        idx = lowered.find(positive)
+        if idx != -1:
+            return text[:idx] + negative + text[idx + len(positive) :]
+    for first, second in _ANTONYMS:
+        match = re.search(rf"\b{first}\b", lowered)
+        if match:
+            replacement = second
+            if match.group(0)[:1].isupper():
+                replacement = second.capitalize()
+            return text[: match.start()] + replacement + text[match.end() :]
+        match = re.search(rf"\b{second}\b", lowered)
+        if match:
+            replacement = first
+            if match.group(0)[:1].isupper():
+                replacement = first.capitalize()
+            return text[: match.start()] + replacement + text[match.end() :]
+    return None
+
+
+def synthesize_conflicting_source(
+    source: SourceDoc | str,
+    seed: int = 42,
+) -> SourceDoc:
+    """Create a coherent conflicting copy of a source (deterministic).
+
+    Flips a number/date when present, otherwise flips polarity
+    (negation or a curated antonym). The result keeps the topic and
+    wording of the original so the pair reads as a genuine conflict.
+    """
+    if isinstance(source, SourceDoc):
+        text, title = source.text, source.title
+    else:
+        text, title = str(source), None
+    text = normalize_whitespace(text)
+    rng = random.Random(seed + (sum(text.encode("utf-8")) % 10000))
+    flipped: str | None = None
+    numbers = list(_NUMBER_RE.finditer(text))
+    if numbers:
+        match = rng.choice(numbers)
+        replacement = _perturb_number(match.group(0), rng)
+        if replacement != match.group(0):
+            flipped = text[: match.start()] + replacement + text[match.end() :]
+    if flipped is None:
+        flipped = _flip_polarity(text)
+    if flipped is None:
+        for idx, month in enumerate(_MONTHS):
+            if month in text:
+                flipped = text.replace(month, _MONTHS[(idx + 1) % 12], 1)
+                break
+    if flipped is None or normalize_whitespace(flipped) == text:
+        raise ValueError(f"cannot synthesize a conflict from source: {text[:80]!r}")
+    return SourceDoc(id="S999", title=title, text=normalize_whitespace(flipped))
+
+
+def make_synthetic_contradiction_case(
+    task: ResearchTask,
+    seed: int = 42,
+) -> ResearchTask:
+    """Contradiction case via a perturbed copy of the first gold source."""
+    gold_ids = _gold_ids(task, None)
+    gold = next(s for s in task.sources if s.id == gold_ids[0])
+    conflicting = synthesize_conflicting_source(gold, seed=seed)
+    result = make_contradiction_case(task, conflicting)
+    if "synthetic_conflict" not in result.tags:
+        result.tags = [*result.tags, "synthetic_conflict"]
+    return result

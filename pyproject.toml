@@ -22,9 +22,19 @@ dev = [
 hf = [
     "datasets>=2.20",
 ]
+train = [
+    "torch",
+    "unsloth",
+    "trl>=0.19",
+    "transformers>=4.49",
+    "peft>=0.11",
+    "datasets>=2.20",
+    "accelerate",
+    "bitsandbytes; sys_platform != 'darwin'",
+]
 
 [tool.hatch.build.targets.wheel]
-packages = ["kurisu_research", "eval", "data"]
+packages = ["kurisu_research", "eval", "data", "training"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

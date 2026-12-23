@@ -101,6 +101,37 @@ checks cross-split leakage, verdict and citation-position
 distributions, and token lengths (tiktoken if installed, else
 `chars // 4`, labeled in the report), writing JSON + Markdown reports.
 
+## Phase 3: corpus prep, benchmark, training
+
+```bash
+# Balanced raw task pool (offline JSONL; --hf-datasets with the hf extra)
+python -m data.prepare_corpus --local-jsonl tasks.jsonl \
+  --output data/raw_tasks.jsonl --target-count 1000 --seed 42
+
+# Benchmark any OpenAI-compatible endpoint; verify + compare runs
+python -m eval.run_benchmark --input data/splits/benchmark_test.jsonl \
+  --model <model> --base-url http://localhost:11434/v1 \
+  --out-dir runs/base --resume --strip-think
+python -m eval.compare_runs --runs base=runs/base/summary.json \
+  sft=runs/sft/summary.json --out comparison.md
+
+# Kaggle/Colab 2-stage training (install the train extra on the GPU box)
+pip install -e ".[train]"
+python -m training.train_sft --config configs/train_sft.yaml \
+  --train-file data/splits/train_sft.jsonl \
+  --val-file data/splits/val_sft.jsonl --output-dir outputs/sft --dry-run
+python -m training.train_grpo --config configs/train_grpo.yaml \
+  --train-file data/splits/train_grpo.jsonl \
+  --sft-adapter outputs/sft/adapter --output-dir outputs/grpo --dry-run
+python -m training.export_gguf --adapter-dir outputs/grpo/adapter \
+  --output-dir outputs/gguf --quants Q4_K_M Q5_K_M Q8_0 --dry-run
+ollama create kurisu-4b-research -f packaging/Modelfile
+```
+
+GPU libraries (`torch`, `unsloth`, `trl`, `transformers`, `peft`) are
+optional (`.[train]`) and lazy-imported only inside full training/export
+runs; config checks and `--dry-run` work on CPU with no network.
+
 ## Run
 
 Requires Python 3.10+. Runtime deps: `pydantic`, `PyYAML`.
