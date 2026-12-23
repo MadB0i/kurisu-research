@@ -39,16 +39,24 @@ def extract_citations(text: str) -> list[str]:
     return [match.strip() for match in _CITATION_RE.findall(text)]
 
 
+_QUOTE_CHARS_RE = re.compile(r"[\u2018\u2019\u201c\u201d\u00ab\u00bb\"']")
+_DASH_CHARS_RE = re.compile(r"[\u2013\u2014\u2212-]")
+_DIGIT_DASH_RE = re.compile(r"(?<=\d)\s*-\s*(?=\d)")
+
+
 def normalize_for_comparison(text: str) -> str:
-    """Normalize whitespace and smart quotes only (for verbatim quote checks)."""
-    replaced = (
-        text.replace("\u201c", '"')
-        .replace("\u201d", '"')
-        .replace("\u2018", "'")
-        .replace("\u2019", "'")
-        .replace("\u00ab", '"')
-        .replace("\u00bb", '"')
-    )
+    """Normalize whitespace, quote characters, and dash variants only.
+
+    Used solely for verbatim quote grounding: every quote character
+    becomes a straight single quote (so inner double quotes escaped
+    as single quotes still match), dash variants become ``-``, and
+    spaces around dashes between digits are removed (``1 –5`` ->
+    ``1-5``). Words/punctuation are otherwise untouched, so paraphrases
+    still fail grounding.
+    """
+    replaced = _DASH_CHARS_RE.sub("-", str(text))
+    replaced = _DIGIT_DASH_RE.sub("-", replaced)
+    replaced = _QUOTE_CHARS_RE.sub("'", replaced)
     return re.sub(r"\s+", " ", replaced).strip()
 
 

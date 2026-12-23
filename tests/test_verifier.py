@@ -416,3 +416,92 @@ def test_fabricated_citation_caps_overall_at_point_four():
     assert report.citation_validity == 0.0
     assert report.overall_score == 0.4
     assert report.passed is False
+
+
+def _punctuation_task() -> ResearchTask:
+    return ResearchTask.model_validate(
+        {
+            "task_id": "punct-1",
+            "query": "What effect did the study report?",
+            "expected_verdict": "ANSWERED",
+            "sources": [
+                {
+                    "id": "S1",
+                    "text": 'The study reported a "strong effect" over 1 \u2013 5 years.',
+                }
+            ],
+        }
+    )
+
+
+def test_quote_grounding_punctuation_variants_pass_but_paraphrase_fails():
+    verbatim = render(
+        verdict="ANSWERED",
+        synthesis="The study reported a strong effect [S1].",
+        evidence="- [S1] \"reported a 'strong effect' over 1-5 years\"",
+    )
+    report = compute_reward(verbatim, _punctuation_task())
+    assert report.quote_grounding == 1.0
+
+    paraphrased = render(
+        verdict="ANSWERED",
+        synthesis="The study reported a strong effect [S1].",
+        evidence='- [S1] "reported a powerful effect over five years"',
+    )
+    bad = compute_reward(paraphrased, _punctuation_task())
+    assert bad.quote_grounding == 0.0
+    assert bad.passed is False
+
+
+def _partial_task() -> ResearchTask:
+    return ResearchTask.model_validate(
+        {
+            "task_id": "p-gap",
+            "query": "Why did the sensor fail and what did repair cost?",
+            "expected_verdict": "PARTIALLY_ANSWERED",
+            "sources": [
+                {
+                    "id": "S1",
+                    "text": (
+                        "The sensor failed after its mainboard "
+                        "short-circuited during a storm."
+                    ),
+                }
+            ],
+        }
+    )
+
+
+def test_gap_statement_in_partial_synthesis_is_not_flagged():
+    raw = render(
+        verdict="PARTIALLY_ANSWERED",
+        synthesis=(
+            "The sensor failed after its mainboard short-circuited "
+            "during a storm [S1]. "
+            "The provided sources do not mention the repair cost."
+        ),
+        evidence='- [S1] "mainboard short-circuited during a storm"',
+        missing="- The repair cost is not stated in the sources.",
+    )
+    report = compute_reward(raw, _partial_task())
+    assert report.claim_citation_coverage == 1.0
+    assert not any(f.startswith("uncited_claim:") for f in report.failures)
+    assert report.passed is True
+
+
+def test_uncited_factual_claim_still_fails_in_partial():
+    raw = render(
+        verdict="PARTIALLY_ANSWERED",
+        synthesis=(
+            "The sensor failed after its mainboard short-circuited "
+            "during a storm [S1]. "
+            "The provided sources do not mention the repair cost. "
+            "The repair was very expensive."
+        ),
+        evidence='- [S1] "mainboard short-circuited during a storm"',
+        missing="- The repair cost is not stated in the sources.",
+    )
+    report = compute_reward(raw, _partial_task())
+    assert report.claim_citation_coverage == 0.5
+    assert any("uncited_claim:" in f and "expensive" in f for f in report.failures)
+    assert report.passed is False

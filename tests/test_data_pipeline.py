@@ -423,6 +423,7 @@ def test_distill_hf_backend_flag_parsing_and_lazy_imports():
     assert defaults.disable_thinking is True
     assert defaults.strip_think is False
     assert defaults.limit is None
+    assert defaults.teacher_guidance is True
 
     explicit = distill_parser().parse_args(
         [
@@ -437,6 +438,10 @@ def test_distill_hf_backend_flag_parsing_and_lazy_imports():
     assert explicit.disable_thinking is False
     assert explicit.strip_think is True
     assert explicit.limit == 25
+    no_guidance = distill_parser().parse_args(
+        ["--input", "tasks.jsonl", "--no-teacher-guidance"]
+    )
+    assert no_guidance.teacher_guidance is False
 
     root = Path(__file__).parent.parent
     result = subprocess.run(
@@ -491,6 +496,47 @@ def test_distill_hf_mocked_repair_with_strip_think(tmp_path):
     assert len(teacher.calls) == 2
     record = json.loads((tmp_path / "sft.jsonl").read_text(encoding="utf-8"))
     assert record["messages"][-1]["content"] == perfect_output(make_task())
+
+
+def test_teacher_guidance_reaches_teacher_but_never_saved_sft(tmp_path):
+    task = make_task()
+    teacher = FakeTeacher([perfect_output(task)])
+    summary = distill_tasks(
+        [task],
+        teacher,
+        tmp_path / "sft.jsonl",
+        tmp_path / "rej.jsonl",
+        repair_attempts=0,
+        teacher_guidance=True,
+    )
+    assert summary["accepted"] == 1
+    teacher_user = teacher.calls[0][-1]["content"]
+    assert "[TEACHER GUIDANCE — DO NOT MENTION IN OUTPUT]" in teacher_user
+    assert "expected_verdict: ANSWERED" in teacher_user
+    assert "supporting_source_ids: ['S1']" in teacher_user
+    assert "expected_contradiction_pairs:" in teacher_user
+
+    record = json.loads((tmp_path / "sft.jsonl").read_text(encoding="utf-8"))
+    saved_dump = json.dumps(record["messages"])
+    assert "TEACHER GUIDANCE" not in saved_dump
+    assert "expected_verdict:" not in saved_dump
+    clean = build_messages(task.query, list(task.sources))
+    assert record["messages"][:2] == clean
+
+
+def test_teacher_guidance_disabled_sends_clean_prompt(tmp_path):
+    task = make_task()
+    teacher = FakeTeacher([perfect_output(task)])
+    distill_tasks(
+        [task],
+        teacher,
+        tmp_path / "sft.jsonl",
+        tmp_path / "rej.jsonl",
+        repair_attempts=0,
+        teacher_guidance=False,
+    )
+    clean = build_messages(task.query, list(task.sources))
+    assert teacher.calls[0] == clean
 
 
 def test_distill_main_hf_forces_concurrency_and_uses_factory(tmp_path, monkeypatch):

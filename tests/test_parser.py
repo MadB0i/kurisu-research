@@ -141,4 +141,10 @@ def test_extract_citations():
 
 
 def test_normalize_for_comparison():
-    assert normalize_for_comparison("  a\u201d  b\n c\u2019d ") == 'a" b c\'d'
+    # All quote variants collapse to a straight single quote.
+    assert normalize_for_comparison("  a\u201d  b\n c\u2019d ") == "a' b c'd"
+    assert normalize_for_comparison('say "hi" and \u201chello\u201d') == "say 'hi' and 'hello'"
+    # Dash variants unify; spaces around digit dashes are removed.
+    assert normalize_for_comparison("over 1 \u2013 5 years") == "over 1-5 years"
+    assert normalize_for_comparison("over 1 \u20145 years") == "over 1-5 years"
+    assert normalize_for_comparison("well - known") == "well - known"

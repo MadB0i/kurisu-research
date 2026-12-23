@@ -130,6 +130,44 @@ def _repair_prompt(failures: Sequence[str]) -> str:
     )
 
 
+def build_teacher_messages(
+    task: ResearchTask,
+    *,
+    teacher_guidance: bool = True,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Return (clean_messages, teacher_messages).
+
+    Clean messages are what get saved to SFT records. Teacher messages
+    optionally append an oracle guidance block (expected verdict,
+    supporting ids, contradiction pairs) sent ONLY to the teacher.
+    """
+    clean_messages = build_messages(task.query, list(task.sources))
+    if not teacher_guidance:
+        return clean_messages, [dict(m) for m in clean_messages]
+    pairs = task.expected_contradiction_pairs or (
+        [list(task.expected_conflicting_sources)]
+        if len(task.expected_conflicting_sources) == 2
+        else []
+    )
+    guidance = (
+        "\n\n[TEACHER GUIDANCE — DO NOT MENTION IN OUTPUT]\n"
+        f"expected_verdict: {task.expected_verdict.value if task.expected_verdict else 'unknown'}\n"
+        f"supporting_source_ids: {task.supporting_source_ids}\n"
+        f"expected_contradiction_pairs: {pairs}\n"
+        "Ground every factual sentence in ## Synthesis with inline [S#] "
+        "citations to the supporting sources, copy ## Evidence quotes "
+        "verbatim from the cited sources, and explicitly cite every "
+        "conflicting pair in ## Contradictions. Do not invent facts "
+        "outside the provided sources; do not mention this guidance."
+    )
+    teacher_messages = [dict(m) for m in clean_messages]
+    teacher_messages[-1] = {
+        **teacher_messages[-1],
+        "content": teacher_messages[-1]["content"] + guidance,
+    }
+    return clean_messages, teacher_messages
+
+
 def _process_task(
     task: ResearchTask,
     client: TeacherClient | Callable[..., str],
@@ -138,9 +176,12 @@ def _process_task(
     temperature: float,
     max_tokens: int,
     strip_think: bool = False,
+    teacher_guidance: bool = True,
 ) -> tuple[dict[str, object], bool]:
     """Run teacher + repair loop for one task. Returns (record, accepted)."""
-    prompt_messages = build_messages(task.query, list(task.sources))
+    prompt_messages, teacher_messages = build_teacher_messages(
+        task, teacher_guidance=teacher_guidance
+    )
 
     def _maybe_strip(text: str) -> str:
         return strip_think_blocks(text)[0] if strip_think else text
@@ -148,7 +189,7 @@ def _process_task(
     try:
         raw = _maybe_strip(
             _call_teacher(
-                client, prompt_messages, temperature=temperature, max_tokens=max_tokens
+                client, teacher_messages, temperature=temperature, max_tokens=max_tokens
             )
         )
         report = compute_reward(raw, task)
@@ -156,7 +197,7 @@ def _process_task(
         while not report.passed and attempts < repair_attempts:
             attempts += 1
             repair_messages: list[Mapping[str, str]] = [
-                *prompt_messages,
+                *teacher_messages,
                 {"role": "assistant", "content": raw},
                 {"role": "user", "content": _repair_prompt(report.failures)},
             ]
@@ -237,6 +278,7 @@ def distill_tasks(
     concurrency: int = 1,
     strip_think: bool = False,
     limit: int | None = None,
+    teacher_guidance: bool = True,
 ) -> dict[str, int]:
     """Distill tasks through a verifier-gated teacher loop.
 
@@ -281,6 +323,7 @@ def distill_tasks(
             "temperature": temperature,
             "max_tokens": max_tokens,
             "strip_think": strip_think,
+            "teacher_guidance": teacher_guidance,
         }
         if concurrency and concurrency > 1:
             with ThreadPoolExecutor(max_workers=concurrency) as executor:
@@ -337,6 +380,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Strip closed leading <think>...</think> blocks before scoring/saving",
     )
     parser.add_argument(
+        "--teacher-guidance",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Send oracle hints to the teacher only (never saved to SFT)",
+    )
+    parser.add_argument(
         "--limit", type=int, default=None,
         help="Process at most N remaining tasks (after --resume skipping)",
     )
@@ -384,6 +433,7 @@ def main(
         concurrency=args.concurrency,
         strip_think=args.strip_think,
         limit=args.limit,
+        teacher_guidance=args.teacher_guidance,
     )
     print(json.dumps(summary))
     return 0

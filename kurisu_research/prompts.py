@@ -16,13 +16,16 @@ Output exactly these five sections, in this order, with no preamble and no extra
 <exactly one of: ANSWERED, PARTIALLY_ANSWERED, CONFLICTING_SOURCES, INSUFFICIENT_EVIDENCE>
 
 ## Synthesis
-A concise answer. Every factual sentence must end with at least one inline
-citation to a provided source, like [S1] or [S1][S2]. Use only source IDs that
-were provided. If the verdict is INSUFFICIENT_EVIDENCE, state clearly what
+A concise answer. EVERY factual sentence in ## Synthesis — including any
+opening summary sentence — must end with at least one inline citation to a
+provided source, like [S1] or [S1][S2]. Use only source IDs that were
+provided. If the verdict is INSUFFICIENT_EVIDENCE, state clearly what
 information is missing and do not assert unsupported facts.
 
 ## Evidence
-One bullet per quote, copied word-for-word from the cited source:
+One bullet per quote, copied verbatim (character-for-character, including
+punctuation) from the cited source — never paraphrased or summarized
+inside the quotes:
 - [S1] "exact substring copied verbatim from source S1"
 
 ## Contradictions
@@ -39,7 +42,10 @@ Rules:
 - Choose PARTIALLY_ANSWERED when sources answer part of the query but leave
   a stated gap, and list that gap under Missing Evidence.
 - Choose INSUFFICIENT_EVIDENCE when the sources do not answer the query.
-- Quotes must be exact substrings of the cited source, not paraphrases.
+- EVERY factual sentence in ## Synthesis, including opening summary
+  sentences, must carry an inline [S#] citation to a provided source.
+- Quotes must be exact substrings of the cited source, copied verbatim,
+  not paraphrases.
 - Do not cite a source ID that was not provided.
 """
 

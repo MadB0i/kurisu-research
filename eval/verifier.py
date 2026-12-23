@@ -153,6 +153,36 @@ def _contradiction_score(
     return round(len(found) / len(expected_ids), 6)
 
 
+_GAP_STATEMENT_RES = (
+    re.compile(
+        r"\bno\s+(information|mention|evidence|details?)\b[^.!?]*\b"
+        r"(provided\s+)?sources?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(provided\s+)?sources?\s+(do\s+not|does\s+not|did\s+not|"
+        r"don't|doesn't)\s+(mention|specify|provide|state|include|cover|"
+        r"address|contain|report|describe)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(can\s*not|cannot|could\s+not|couldn't)\s+be\s+determined\b"
+        r"[^.!?]*\b(provided\s+)?sources?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnot\s+(mentioned|specified|provided|stated|covered)\s+in\s+"
+        r"(the\s+)?(provided\s+)?sources?\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _is_gap_statement(claim: str) -> bool:
+    """True for explicit missing-evidence sentences (not factual claims)."""
+    return any(pattern.search(claim) for pattern in _GAP_STATEMENT_RES)
+
+
 def _coverage_score(
     parsed: ResearchOutput,
     task: ResearchTask,
@@ -169,6 +199,13 @@ def _coverage_score(
     if not claims:
         failures.append("missing_synthesis_claims")
         return 0.0
+    # Explicit gap statements in PARTIALLY_ANSWERED / INSUFFICIENT_EVIDENCE
+    # syntheses are abstention language, not factual claims: they are
+    # exempt from citation coverage (all other claims stay strict).
+    if parsed.verdict in (Verdict.PARTIALLY_ANSWERED, Verdict.INSUFFICIENT_EVIDENCE):
+        claims = [c for c in claims if not _is_gap_statement(c)]
+        if not claims:
+            return 1.0
     cited = 0
     for claim in claims:
         if any(ref in valid_ids for ref in extract_citations(claim)):
