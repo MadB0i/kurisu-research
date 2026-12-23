@@ -19,9 +19,12 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
 ]
+hf = [
+    "datasets>=2.20",
+]
 
 [tool.hatch.build.targets.wheel]
-packages = ["kurisu_research", "eval"]
+packages = ["kurisu_research", "eval", "data"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

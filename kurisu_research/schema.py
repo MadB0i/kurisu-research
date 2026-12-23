@@ -33,7 +33,13 @@ class ResearchTask(BaseModel):
     sources: list[SourceDoc] = Field(min_length=1)
     expected_verdict: Verdict | None = None
     expected_conflicting_sources: list[str] = Field(default_factory=list)
+    expected_contradiction_pairs: list[list[str]] = Field(default_factory=list)
+    supporting_source_ids: list[str] = Field(default_factory=list)
     mode: str | None = None
+    domain: str = "general"
+    origin: str = "manual"
+    difficulty: str = "medium"
+    tags: list[str] = Field(default_factory=list)
     metadata: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -41,9 +47,33 @@ class ResearchTask(BaseModel):
         ids = [source.id for source in self.sources]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate source ids in task")
-        unknown = [s for s in self.expected_conflicting_sources if s not in set(ids)]
+        id_set = set(ids)
+        unknown = [s for s in self.expected_conflicting_sources if s not in id_set]
         if unknown:
             raise ValueError(f"expected_conflicting_sources not in sources: {unknown}")
+        unknown_supporting = [s for s in self.supporting_source_ids if s not in id_set]
+        if unknown_supporting:
+            raise ValueError(f"supporting_source_ids not in sources: {unknown_supporting}")
+        for pair in self.expected_contradiction_pairs:
+            if len(pair) != 2:
+                raise ValueError("expected_contradiction_pairs must contain pairs")
+            unknown_pair = [s for s in pair if s not in id_set]
+            if unknown_pair:
+                raise ValueError(
+                    f"expected_contradiction_pairs not in sources: {unknown_pair}"
+                )
+        # Keep the Phase 1 list and the Phase 2 pairs in sync when only one is set.
+        if self.expected_contradiction_pairs and not self.expected_conflicting_sources:
+            flat: list[str] = []
+            for pair in self.expected_contradiction_pairs:
+                for source_id in pair:
+                    if source_id not in flat:
+                        flat.append(source_id)
+            self.expected_conflicting_sources = flat
+        elif len(self.expected_conflicting_sources) == 2 and not (
+            self.expected_contradiction_pairs
+        ):
+            self.expected_contradiction_pairs = [list(self.expected_conflicting_sources)]
         return self
 
     @property

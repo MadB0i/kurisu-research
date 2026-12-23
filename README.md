@@ -69,6 +69,38 @@ Seed modes: single-source synthesis, multi-source synthesis, direct
 contradiction, unanswerable trap, partial evidence, near-miss
 distractor (2 cases each).
 
+## Phase 2: dataset pipeline
+
+`data/corpora.py` ingests local JSONL (always offline) and, lazily via
+the optional `hf` extra (`pip install -e ".[hf]"`), SciFact / QASPER /
+PubMedQA / HotpotQA / SQuAD v2 into normalized `ResearchTask`s with
+deterministic `[S1]...` IDs and SHA-256 document hashes.
+`data/trap_builder.py` derives unanswerable traps, partial-evidence
+compound questions, contradiction cases, and shuffled/padded variants
+with remapped gold IDs.
+
+```bash
+# Verifier-gated teacher distillation (OpenAI-compatible endpoint, stdlib HTTP)
+python -m data.distill_sft --input tasks.jsonl --output sft.jsonl \
+  --rejected-output rejected.jsonl --model <teacher> \
+  --base-url http://localhost:11434/v1 --api-key-env OPENAI_API_KEY \
+  --repair-attempts 1 --resume
+
+# Zero-leakage Union-Find splitting (shared doc/query => same split)
+python -m data.build_splits --sft-input sft.jsonl --tasks-input tasks.jsonl \
+  --out-dir data/splits --seed 42
+
+# Quality gates; exits non-zero on any failure
+python -m data.audit_dataset --data-dir data/splits --max-tokens 4096 \
+  --report-out data/audit_report.json
+```
+
+Splitting emits `train_sft.jsonl`, `val_sft.jsonl`, `train_grpo.jsonl`,
+and `benchmark_test.jsonl`. The auditor re-verifies all SFT outputs,
+checks cross-split leakage, verdict and citation-position
+distributions, and token lengths (tiktoken if installed, else
+`chars // 4`, labeled in the report), writing JSON + Markdown reports.
+
 ## Run
 
 Requires Python 3.10+. Runtime deps: `pydantic`, `PyYAML`.
