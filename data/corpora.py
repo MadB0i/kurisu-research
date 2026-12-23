@@ -13,12 +13,40 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from kurisu_research.schema import ResearchTask, SourceDoc, Verdict
 
 SUPPORTED_HF_DATASETS = ("scifact", "qasper", "pubmed_qa", "hotpot_qa", "squad_v2")
+
+# Canonical Hub repo ids (datasets>=4 requires namespace/name; bare
+# script-era names like "squad_v2" no longer resolve).
+HF_REPO_IDS: dict[str, str] = {
+    "scifact": "allenai/scifact",
+    "qasper": "allenai/qasper",
+    "pubmed_qa": "qiaojin/PubMedQA",
+    "hotpot_qa": "hotpotqa/hotpot_qa",
+    "squad_v2": "rajpurkar/squad_v2",
+}
+
+# Default subset/config name where the canonical repo needs one.
+HF_DATASET_CONFIGS: dict[str, str] = {
+    "pubmed_qa": "pqa_labeled",
+    "hotpot_qa": "distractor",
+}
+
+# Repos whose main revision is a legacy dataset script (unsupported by
+# datasets>=4) are read from the Hub's parquet-conversion revision.
+HF_DATASET_REVISIONS: dict[str, str] = {
+    "qasper": "refs/convert/parquet",
+}
+
+_SCIFACT_PARQUET_BASE = (
+    "https://huggingface.co/datasets/allenai/scifact/resolve/"
+    "refs%2Fconvert%2Fparquet"
+)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _NON_WORD_RE = re.compile(r"[^\w\s]", re.UNICODE)
@@ -35,8 +63,9 @@ def normalize_query_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", lowered).strip()
 
 
+@lru_cache(maxsize=65536)
 def document_hash(text: str) -> str:
-    """SHA-256 of the whitespace-normalized document text."""
+    """SHA-256 of the whitespace-normalized document text (cached)."""
     return hashlib.sha256(normalize_whitespace(text).encode("utf-8")).hexdigest()
 
 
@@ -319,13 +348,21 @@ def _evidence_supporting_positions(sources: Sequence[Any], evidences: Sequence[A
     return out
 
 
-def _qasper_task(record: Mapping[str, Any], index: int) -> ResearchTask:
+def _qasper_sources(record: Mapping[str, Any]) -> list[Any]:
     sources: list[Any] = []
     abstract = record.get("abstract")
     if abstract:
         sources.append({"title": str(record.get("title", "")), "text": str(abstract)})
     full_text = record.get("full_text")
-    if isinstance(full_text, Mapping):
+    if isinstance(full_text, Mapping) and "paragraphs" in full_text:
+        # Hub parquet shape: {"section_name": [...], "paragraphs": [[...]]}
+        sections = list(full_text.get("section_name") or [])
+        paragraphs = list(full_text.get("paragraphs") or [])
+        for position, paras in enumerate(paragraphs):
+            title = str(sections[position]) if position < len(sections) else ""
+            body = paras if isinstance(paras, str) else " ".join(str(p) for p in paras or [])
+            sources.append({"title": title, "text": body})
+    elif isinstance(full_text, Mapping):
         for section, paragraphs in full_text.items():
             body = paragraphs
             if isinstance(body, (list, tuple)):
@@ -333,23 +370,73 @@ def _qasper_task(record: Mapping[str, Any], index: int) -> ResearchTask:
             sources.append({"title": str(section), "text": str(body)})
     elif isinstance(full_text, (list, tuple)):
         sources.extend(_texts_to_sources(list(full_text)))
-    evidences: list[Any] = []
-    for answer in record.get("answers") or []:
-        if isinstance(answer, Mapping):
-            evidences.extend(answer.get("evidence") or [])
-    supporting = _evidence_supporting_positions(sources, evidences)
-    if not supporting and sources:
-        supporting = ["__pos1"]
-    return _build_task(
-        task_id=str(_first(record, "id", "paper_id") or f"qasper-{index}"),
-        query=str(record.get("question", "")),
-        raw_sources=sources,
-        expected_verdict=Verdict.ANSWERED if sources else Verdict.INSUFFICIENT_EVIDENCE,
-        supporting_old_ids=supporting,
-        mode="external_qa",
-        origin="qasper",
-        domain="scientific_qa",
-    )
+    return sources
+
+
+def _qasper_tasks(record: Mapping[str, Any], index: int) -> list[ResearchTask]:
+    """One paper record holds many questions (Hub shape) -> many tasks."""
+    sources = _qasper_sources(record)
+    paper_id = str(_first(record, "id", "paper_id") or f"qasper-{index}")
+    qas = record.get("qas")
+    if isinstance(qas, Mapping):
+        questions = [str(q) for q in (qas.get("question") or [])]
+        answers = list(qas.get("answers") or [])
+        question_ids = [str(q) for q in (qas.get("question_id") or [])]
+    else:
+        questions = [str(record.get("question", ""))]
+        answers = list(record.get("answers") or [])
+        question_ids = []
+    tasks: list[ResearchTask] = []
+    for qi, question in enumerate(questions):
+        if not question.strip():
+            continue
+        entries = answers[qi] if qi < len(answers) else []
+        if isinstance(entries, Mapping):
+            entries = [entries]
+        evidences: list[Any] = []
+        unanswerable = False
+        for entry in entries or []:
+            if not isinstance(entry, Mapping):
+                continue
+            answer_field = entry.get("answer")
+            candidates: list[Mapping[str, Any]] = []
+            if isinstance(answer_field, Mapping):
+                candidates.append(answer_field)
+            elif isinstance(answer_field, list):
+                candidates.extend(a for a in answer_field if isinstance(a, Mapping))
+            if not candidates:
+                candidates.append(entry)
+            for candidate in candidates:
+                if candidate.get("unanswerable"):
+                    unanswerable = True
+                evidences.extend(candidate.get("evidence") or [])
+        supporting = _evidence_supporting_positions(sources, evidences)
+        answered = bool(sources) and not unanswerable and (bool(evidences) or not entries)
+        if answered and not supporting and sources:
+            supporting = ["__pos1"]
+        tasks.append(
+            _build_task(
+                task_id=question_ids[qi] if qi < len(question_ids) and question_ids[qi]
+                else f"{paper_id}-{qi}",
+                query=question,
+                raw_sources=sources,
+                expected_verdict=(
+                    Verdict.ANSWERED if answered else Verdict.INSUFFICIENT_EVIDENCE
+                ),
+                supporting_old_ids=supporting if answered else [],
+                mode="external_qa",
+                origin="qasper",
+                domain="scientific_qa",
+            )
+        )
+    return tasks
+
+
+def _qasper_task(record: Mapping[str, Any], index: int) -> ResearchTask:
+    tasks = _qasper_tasks(record, index)
+    if not tasks:
+        raise ValueError("qasper record contains no questions")
+    return tasks[0]
 
 
 def _scifact_task(record: Mapping[str, Any], index: int) -> ResearchTask:
@@ -399,17 +486,82 @@ HF_CONVERTERS = {
 }
 
 
-def hf_record_to_task(
+def _convert_hf_record(
     dataset_name: str, record: Mapping[str, Any], index: int = 0
-) -> ResearchTask:
-    """Convert one raw Hugging Face record to a task (no network/datasets import)."""
+) -> list[ResearchTask]:
+    """Convert one HF record to one-or-many tasks (QASPER is paper-level)."""
     try:
         converter = HF_CONVERTERS[dataset_name]
     except KeyError:
         raise ValueError(
             f"unsupported HF dataset {dataset_name!r}; supported: {sorted(HF_CONVERTERS)}"
         ) from None
-    return converter(record, index)
+    if dataset_name == "qasper":
+        return _qasper_tasks(record, index)
+    result = converter(record, index)
+    return result if isinstance(result, list) else [result]
+
+
+def hf_record_to_task(
+    dataset_name: str, record: Mapping[str, Any], index: int = 0
+) -> ResearchTask:
+    """Convert one raw Hugging Face record to a task (no network/datasets import)."""
+    return _convert_hf_record(dataset_name, record, index)[0]
+
+
+def _load_scifact_tasks(
+    split: str, limit: int | None, load_dataset: Any
+) -> list[ResearchTask]:
+    """SciFact joined claims: Hub script repo -> parquet conversion files.
+
+    The conversion revision stores claims and corpus as separate
+    parquet configs with incompatible schemas, so load both as plain
+    parquet datasets and join cited/evidence docs by doc_id.
+    """
+    split_name = {"validation": "validation", "test": "test"}.get(split, "train")
+    claims = load_dataset(
+        "parquet",
+        data_files={
+            split_name: f"{_SCIFACT_PARQUET_BASE}/claims/{split_name}/0000.parquet"
+        },
+        split=split_name,
+    )
+    corpus = load_dataset(
+        "parquet",
+        data_files={"train": f"{_SCIFACT_PARQUET_BASE}/corpus/train/0000.parquet"},
+        split="train",
+    )
+    corpus_by_id: dict[str, dict[str, Any]] = {}
+    for doc in corpus:
+        abstract = doc.get("abstract") or []
+        text = " ".join(str(s) for s in abstract) if isinstance(abstract, list) else str(abstract)
+        corpus_by_id[str(doc.get("doc_id"))] = {
+            "doc_id": str(doc.get("doc_id")),
+            "title": str(doc.get("title") or ""),
+            "text": text,
+        }
+    tasks: list[ResearchTask] = []
+    for index, record in enumerate(claims):
+        if limit is not None and len(tasks) >= limit:
+            break
+        cited = [str(c) for c in (record.get("cited_doc_ids") or [])]
+        evidence_doc = str(record.get("evidence_doc_id") or "")
+        docs = list(dict.fromkeys([evidence_doc, *cited]))
+        joined = {
+            "id": str(record.get("id")),
+            "claim": record.get("claim"),
+            "docs": [corpus_by_id[d] for d in docs if d in corpus_by_id],
+            "evidence": {
+                evidence_doc: [{"label": record.get("evidence_label") or "SUPPORT"}]
+            }
+            if evidence_doc
+            else {},
+        }
+        try:
+            tasks.append(_scifact_task(joined, index))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return tasks
 
 
 def load_hf_tasks(
@@ -430,12 +582,31 @@ def load_hf_tasks(
             "Hugging Face ingestion requires the optional `datasets` package: "
             "pip install 'kurisu-research[hf]'"
         ) from exc
-    dataset = load_dataset(dataset_name, split=split, **load_kwargs)
+    if dataset_name == "scifact":
+        return _load_scifact_tasks(split, limit, load_dataset)
+    repo_id = HF_REPO_IDS.get(dataset_name, dataset_name)
+    config_name = load_kwargs.pop("name", None) or HF_DATASET_CONFIGS.get(dataset_name)
+    revision = load_kwargs.pop("revision", None) or HF_DATASET_REVISIONS.get(dataset_name)
+    if revision:
+        load_kwargs["revision"] = revision
+    if config_name:
+        dataset = load_dataset(repo_id, config_name, split=split, **load_kwargs)
+    else:
+        dataset = load_dataset(repo_id, split=split, **load_kwargs)
     tasks: list[ResearchTask] = []
     for index, record in enumerate(dataset):
         if limit is not None and len(tasks) >= limit:
             break
-        tasks.append(hf_record_to_task(dataset_name, dict(record), index=index))
+        try:
+            converted = _convert_hf_record(dataset_name, dict(record), index=index)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            # Skip individual malformed records instead of losing the
+            # whole source; conversion errors are converter-specific.
+            continue
+        for task in converted:
+            if limit is not None and len(tasks) >= limit:
+                break
+            tasks.append(task)
     return tasks
 
 

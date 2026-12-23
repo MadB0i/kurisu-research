@@ -8,10 +8,12 @@ remapped to the new IDs, so downstream code never tracks stale IDs.
 
 from __future__ import annotations
 
+import heapq
 import random
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 from data.corpora import document_hash, normalize_whitespace
 from kurisu_research.schema import ResearchTask, SourceDoc, Verdict
@@ -27,8 +29,9 @@ class _Doc:
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
-def _tokens(text: str) -> set[str]:
-    return set(_TOKEN_RE.findall(text.lower()))
+@lru_cache(maxsize=65536)
+def _tokens(text: str) -> frozenset[str]:
+    return frozenset(_TOKEN_RE.findall(text.lower()))
 
 
 def _coerce_pool_sources(pool: Sequence[object] | None) -> list[_Doc]:
@@ -80,8 +83,8 @@ def _rank_distractors(
         seen.add(text_hash)
         overlap = len(query_tokens & _tokens(doc.text))
         scored.append((-overlap, doc.text, doc))
-    scored.sort(key=lambda row: (row[0], row[1]))
-    return [doc for _, _, doc in scored[:limit]]
+    top = heapq.nsmallest(limit, scored, key=lambda row: (row[0], row[1]))
+    return [doc for _, _, doc in top]
 
 
 def _original_docs(task: ResearchTask) -> list[_Doc]:
@@ -214,18 +217,20 @@ def make_partial_evidence_case(task_a: ResearchTask, task_b: ResearchTask) -> Re
 def make_contradiction_case(
     task: ResearchTask,
     conflicting_source: object,
+    anchor_source_id: str | None = None,
 ) -> ResearchTask:
     """Inject a conflicting source; record the expected conflicting pair.
 
-    The pair is (first supporting/original source, injected source),
-    remapped to their final IDs and stored in both
-    ``expected_conflicting_sources`` and ``expected_contradiction_pairs``.
+    The pair is (anchor source, injected source), remapped to their
+    final IDs and stored in both ``expected_conflicting_sources`` and
+    ``expected_contradiction_pairs``. The anchor defaults to the first
+    supporting/original source.
     """
     pool = _coerce_pool_sources([conflicting_source])
     if not pool:
         raise ValueError("conflicting_source contains no usable text")
     conflicting = pool[0]
-    sid_a_old = _gold_ids(task, None)[0]
+    sid_a_old = anchor_source_id or _gold_ids(task, None)[0]
     sid_a_doc = next(doc for doc in _original_docs(task) if doc.old_id == sid_a_old)
     if document_hash(conflicting.text) == document_hash(sid_a_doc.text):
         raise ValueError("conflicting source duplicates the source it should contradict")
@@ -413,11 +418,24 @@ def make_synthetic_contradiction_case(
     task: ResearchTask,
     seed: int = 42,
 ) -> ResearchTask:
-    """Contradiction case via a perturbed copy of the first gold source."""
-    gold_ids = _gold_ids(task, None)
-    gold = next(s for s in task.sources if s.id == gold_ids[0])
-    conflicting = synthesize_conflicting_source(gold, seed=seed)
-    result = make_contradiction_case(task, conflicting)
+    """Contradiction case via a perturbed copy of a gold source.
+
+    Gold sources are tried in order until one can be flipped cleanly
+    (some fragments, e.g. one-word headings, carry no flippable fact).
+    """
+    last_error: ValueError | None = None
+    result = None
+    for gold_id in _gold_ids(task, None):
+        gold = next(s for s in task.sources if s.id == gold_id)
+        try:
+            conflicting = synthesize_conflicting_source(gold, seed=seed)
+        except ValueError as exc:
+            last_error = exc
+            continue
+        result = make_contradiction_case(task, conflicting, anchor_source_id=gold.id)
+        break
+    if result is None:
+        raise ValueError(f"no gold source could be flipped: {last_error}")
     if "synthetic_conflict" not in result.tags:
         result.tags = [*result.tags, "synthetic_conflict"]
     return result

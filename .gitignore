@@ -12,3 +12,4 @@ models/
 checkpoints/
 *.safetensors
 *.gguf
+artifacts/

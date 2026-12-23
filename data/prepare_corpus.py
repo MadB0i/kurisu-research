@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from data.build_splits import DEFAULT_VERDICT_RATIOS, parse_verdict_ratios
-from data.corpora import SUPPORTED_HF_DATASETS, load_jsonl_tasks
+from data.corpora import SUPPORTED_HF_DATASETS, document_hash, load_jsonl_tasks
 from data.trap_builder import (
     make_partial_evidence_case,
     make_synthetic_contradiction_case,
@@ -105,9 +105,17 @@ def build_balanced_pool(
         if verdict is Verdict.ANSWERED:
             answerable.append(task)
     rng.shuffle(answerable)
-    distractors: list[SourceDoc] = [
-        source for task in pool for source in task.sources
-    ]
+    # Dedupe the pool by content hash: multi-question sources (e.g.
+    # one QASPER paper per question) repeat the same documents many
+    # times, which would otherwise blow up distractor ranking.
+    distractors: list[SourceDoc] = []
+    seen_hashes: set[str] = set()
+    for task in pool:
+        for source in task.sources:
+            source_hash = document_hash(source.text)
+            if source_hash not in seen_hashes:
+                seen_hashes.add(source_hash)
+                distractors.append(source)
     used_ids: set[str] = set()
     results: list[ResearchTask] = []
 
@@ -185,13 +193,18 @@ def build_balanced_pool(
     remaining = quotas["CONFLICTING_SOURCES"] - min(
         len(native["CONFLICTING_SOURCES"]), quotas["CONFLICTING_SOURCES"]
     )
+    conflict_attempts = 0
+    max_conflict_attempts = max(100, len(answerable) * 10)
     for round_no, task in cycle(list(answerable)):
-        if remaining <= 0:
+        if remaining <= 0 or conflict_attempts >= max_conflict_attempts:
             break
-        add(
-            make_synthetic_contradiction_case(task, seed=seed + round_no),
-            seed + 4000 * (round_no + 1) + len(results),
-        )
+        conflict_attempts += 1
+        try:
+            synthetic = make_synthetic_contradiction_case(task, seed=seed + round_no)
+        except ValueError:
+            # No gold source in this task carries a flippable fact; skip it.
+            continue
+        add(synthetic, seed + 4000 * (round_no + 1) + len(results))
         remaining -= 1
 
     if not answerable and quotas["ANSWERED"] > len(native["ANSWERED"]):
