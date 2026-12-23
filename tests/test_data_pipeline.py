@@ -1,12 +1,15 @@
 """Phase 2 tests: corpora, traps, distillation, splits, audit (all offline)."""
 
 import json
+import subprocess
+import sys
 import urllib.request
 from collections import Counter
 from pathlib import Path
 
 import pytest
 
+import data.distill_sft as distill_module
 from data.audit_dataset import audit_dataset
 from data.audit_dataset import main as audit_main
 from data.build_splits import build_splits
@@ -20,6 +23,7 @@ from data.corpora import (
     truncate_to_sentences,
 )
 from data.distill_sft import UrllibChatClient, distill_tasks
+from data.distill_sft import build_parser as distill_parser
 from data.distill_sft import main as distill_main
 from data.prepare_corpus import build_balanced_pool, prompt_token_count
 from data.prepare_corpus import build_parser as prepare_parser
@@ -409,6 +413,125 @@ def test_distill_cli_with_injected_client(tmp_path):
     )
     assert code == 0
     assert len(teacher.calls) == 1
+
+
+def test_distill_hf_backend_flag_parsing_and_lazy_imports():
+    defaults = distill_parser().parse_args(["--input", "tasks.jsonl"])
+    assert defaults.backend == "openai"
+    assert defaults.load_in_4bit is False
+    assert defaults.dtype == "float16"
+    assert defaults.disable_thinking is True
+    assert defaults.strip_think is False
+    assert defaults.limit is None
+
+    explicit = distill_parser().parse_args(
+        [
+            "--input", "tasks.jsonl", "--backend", "hf", "--load-in-4bit",
+            "--dtype", "bfloat16", "--no-disable-thinking",
+            "--strip-think", "--limit", "25", "--concurrency", "4",
+        ]
+    )
+    assert explicit.backend == "hf"
+    assert explicit.load_in_4bit is True
+    assert explicit.dtype == "bfloat16"
+    assert explicit.disable_thinking is False
+    assert explicit.strip_think is True
+    assert explicit.limit == 25
+
+    root = Path(__file__).parent.parent
+    result = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; import data.distill_sft;"
+            " print('torch' in sys.modules, 'transformers' in sys.modules)",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False False"
+
+
+def test_distill_limit_and_strip_think(tmp_path):
+    think_perfect = "<think>reasoning</think>\n" + perfect_output(make_task())
+    teacher = FakeTeacher([think_perfect, think_perfect, think_perfect])
+    summary = distill_tasks(
+        [make_task("t1"), make_task("t2"), make_task("t3")],
+        teacher,
+        tmp_path / "sft.jsonl",
+        tmp_path / "rej.jsonl",
+        repair_attempts=0,
+        strip_think=True,
+        limit=2,
+    )
+    assert summary == {"processed": 2, "accepted": 2, "rejected": 0, "skipped": 0}
+    assert len(teacher.calls) == 2
+    saved = (tmp_path / "sft.jsonl").read_text(encoding="utf-8")
+    assert "<think>" not in saved
+
+
+def test_distill_hf_mocked_repair_with_strip_think(tmp_path):
+    teacher = FakeTeacher(
+        [
+            "<think>draft</think>\n" + FLAWED,
+            "<think>fixed</think>\n" + perfect_output(make_task()),
+        ]
+    )
+    summary = distill_tasks(
+        [make_task()],
+        teacher,
+        tmp_path / "sft.jsonl",
+        tmp_path / "rej.jsonl",
+        repair_attempts=1,
+        strip_think=True,
+    )
+    assert summary["accepted"] == 1
+    assert len(teacher.calls) == 2
+    record = json.loads((tmp_path / "sft.jsonl").read_text(encoding="utf-8"))
+    assert record["messages"][-1]["content"] == perfect_output(make_task())
+
+
+def test_distill_main_hf_forces_concurrency_and_uses_factory(tmp_path, monkeypatch):
+    input_path = tmp_path / "tasks.jsonl"
+    input_path.write_text(
+        json.dumps(make_task().model_dump(mode="json")) + "\n", encoding="utf-8"
+    )
+    factory_calls: dict[str, object] = {}
+
+    def fake_factory(model_id, **kwargs):
+        factory_calls["model_id"] = model_id
+        factory_calls.update(kwargs)
+        return FakeTeacher([perfect_output(make_task())])
+
+    captured: dict[str, object] = {}
+
+    def fake_distill(tasks, client, output, rejected, **kwargs):
+        captured.update(kwargs)
+        return {"processed": 1, "accepted": 1, "rejected": 0, "skipped": 0}
+
+    monkeypatch.setattr(distill_module, "create_hf_client", fake_factory)
+    monkeypatch.setattr(distill_module, "distill_tasks", fake_distill)
+    code = distill_main(
+        [
+            "--input", str(input_path),
+            "--output", str(tmp_path / "sft.jsonl"),
+            "--rejected-output", str(tmp_path / "rej.jsonl"),
+            "--backend", "hf", "--model", "Qwen/Qwen3.5-32B",
+            "--load-in-4bit", "--dtype", "bfloat16",
+            "--no-disable-thinking", "--strip-think", "--limit", "25",
+            "--concurrency", "4",
+        ]
+    )
+    assert code == 0
+    assert factory_calls["model_id"] == "Qwen/Qwen3.5-32B"
+    assert factory_calls["load_in_4bit"] is True
+    assert factory_calls["dtype"] == "bfloat16"
+    assert factory_calls["disable_thinking"] is False
+    assert captured["concurrency"] == 1
+    assert captured["strip_think"] is True
+    assert captured["limit"] == 25
 
 
 def test_urllib_client_parses_openai_response(monkeypatch):

@@ -6,6 +6,12 @@ Usage:
         --base-url http://localhost:11434/v1 --api-key-env OPENAI_API_KEY \
         --repair-attempts 1 --resume
 
+    # Direct local HF teacher (Kaggle T4 x2, 4-bit 14B/32B, no HTTP server):
+    python -m data.distill_sft --input tasks.jsonl --output sft.jsonl \
+        --rejected-output rejected.jsonl --backend hf \
+        --model <hf-teacher> --load-in-4bit --dtype float16 \
+        --strip-think --limit 25 --resume
+
 Every teacher completion is scored by eval.verifier.compute_reward.
 Passing outputs become chat SFT records; failing outputs get up to
 `repair_attempts` targeted repair turns (the teacher sees the exact
@@ -29,7 +35,9 @@ from pathlib import Path
 from typing import Protocol
 
 from data.corpora import load_jsonl_tasks
+from eval.run_benchmark import strip_think_blocks
 from eval.verifier import compute_reward
+from kurisu_research.hf_client import create_hf_client
 from kurisu_research.prompts import build_messages
 from kurisu_research.schema import ResearchTask
 
@@ -129,12 +137,19 @@ def _process_task(
     repair_attempts: int,
     temperature: float,
     max_tokens: int,
+    strip_think: bool = False,
 ) -> tuple[dict[str, object], bool]:
     """Run teacher + repair loop for one task. Returns (record, accepted)."""
     prompt_messages = build_messages(task.query, list(task.sources))
+
+    def _maybe_strip(text: str) -> str:
+        return strip_think_blocks(text)[0] if strip_think else text
+
     try:
-        raw = _call_teacher(
-            client, prompt_messages, temperature=temperature, max_tokens=max_tokens
+        raw = _maybe_strip(
+            _call_teacher(
+                client, prompt_messages, temperature=temperature, max_tokens=max_tokens
+            )
         )
         report = compute_reward(raw, task)
         attempts = 0
@@ -145,8 +160,13 @@ def _process_task(
                 {"role": "assistant", "content": raw},
                 {"role": "user", "content": _repair_prompt(report.failures)},
             ]
-            raw = _call_teacher(
-                client, repair_messages, temperature=temperature, max_tokens=max_tokens
+            raw = _maybe_strip(
+                _call_teacher(
+                    client,
+                    repair_messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
             )
             report = compute_reward(raw, task)
     except Exception as exc:  # noqa: BLE001 - one bad task must not kill the run
@@ -215,13 +235,18 @@ def distill_tasks(
     max_tokens: int = 2048,
     resume: bool = False,
     concurrency: int = 1,
+    strip_think: bool = False,
+    limit: int | None = None,
 ) -> dict[str, int]:
     """Distill tasks through a verifier-gated teacher loop.
 
     Writes accepted SFT records and rejected records as JSONL, flushing
     after every line. With ``resume=True``, task_ids already present in
     either output file are skipped without calling the teacher.
+    ``limit`` caps how many *remaining* (post-resume) tasks are processed.
     """
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be >= 0")
     output_path = Path(output_path)
     rejected_path = Path(rejected_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -230,6 +255,8 @@ def distill_tasks(
     done = _processed_task_ids(output_path, rejected_path) if resume else set()
     skipped = sum(1 for task in task_list if task.task_id in done)
     pending = [task for task in task_list if task.task_id not in done]
+    if limit is not None:
+        pending = pending[:limit]
     accepted = 0
     rejected = 0
     mode = "a" if resume else "w"
@@ -253,6 +280,7 @@ def distill_tasks(
             "repair_attempts": repair_attempts,
             "temperature": temperature,
             "max_tokens": max_tokens,
+            "strip_think": strip_think,
         }
         if concurrency and concurrency > 1:
             with ThreadPoolExecutor(max_workers=concurrency) as executor:
@@ -288,6 +316,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Env var holding the API key (empty value = no auth header)",
     )
     parser.add_argument("--model", default="local-teacher")
+    parser.add_argument(
+        "--backend", choices=("openai", "hf"), default="openai",
+        help="openai: HTTP teacher (default); hf: direct local Transformers",
+    )
+    parser.add_argument(
+        "--load-in-4bit", action="store_true",
+        help="NF4 4-bit quantization via bitsandbytes (--backend hf)",
+    )
+    parser.add_argument(
+        "--dtype", choices=("auto", "float16", "bfloat16", "float32"),
+        default="float16",
+    )
+    parser.add_argument(
+        "--disable-thinking", action=argparse.BooleanOptionalAction, default=True,
+        help="Pass enable_thinking=False to chat template (--backend hf)",
+    )
+    parser.add_argument(
+        "--strip-think", action="store_true",
+        help="Strip closed leading <think>...</think> blocks before scoring/saving",
+    )
+    parser.add_argument(
+        "--limit", type=int, default=None,
+        help="Process at most N remaining tasks (after --resume skipping)",
+    )
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-tokens", type=int, default=2048)
@@ -303,9 +355,22 @@ def main(
     args = build_parser().parse_args(argv)
     if args.concurrency < 1:
         raise SystemExit("--concurrency must be >= 1")
+    if args.limit is not None and args.limit < 0:
+        raise SystemExit("--limit must be >= 0")
+    if args.backend == "hf":
+        # Single-GPU teacher safety: local generation is never concurrent.
+        args.concurrency = 1
     if client is None:
-        api_key = os.environ.get(args.api_key_env, "") if args.api_key_env else ""
-        client = UrllibChatClient(args.base_url, api_key=api_key, model=args.model)
+        if args.backend == "hf":
+            client = create_hf_client(
+                args.model,
+                load_in_4bit=args.load_in_4bit,
+                dtype=args.dtype,
+                disable_thinking=args.disable_thinking,
+            )
+        else:
+            api_key = os.environ.get(args.api_key_env, "") if args.api_key_env else ""
+            client = UrllibChatClient(args.base_url, api_key=api_key, model=args.model)
     tasks = load_jsonl_tasks(args.input)
     summary = distill_tasks(
         tasks,
@@ -317,6 +382,8 @@ def main(
         max_tokens=args.max_tokens,
         resume=args.resume,
         concurrency=args.concurrency,
+        strip_think=args.strip_think,
+        limit=args.limit,
     )
     print(json.dumps(summary))
     return 0
