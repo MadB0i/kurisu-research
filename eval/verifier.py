@@ -24,16 +24,18 @@ from eval.parser import (
 )
 from kurisu_research.schema import ResearchOutput, ResearchTask, Verdict, VerificationReport
 
-# Weights sum to 1.0. `passed` additionally requires every sub-score == 1.0
-# (zero-hallucination gate); the weighted score still gives partial credit
-# as a shaped training reward.
+# Weights sum strictly to 1.0 across all 7 sub-scores. `passed`
+# additionally requires every sub-score == 1.0 (zero-hallucination
+# gate); overall_score is capped at 0.50 for a wrong verdict and at
+# 0.40 for fabricated citations (see score_output).
 WEIGHTS: dict[str, float] = {
-    "format_compliance": 0.15,
+    "format_compliance": 0.10,
     "citation_validity": 0.20,
     "quote_grounding": 0.20,
     "verdict_accuracy": 0.20,
     "contradiction_recall": 0.10,
-    "claim_citation_coverage": 0.15,
+    "claim_citation_coverage": 0.10,
+    "section_consistency": 0.10,
 }
 
 _CHECKED_SECTIONS = ("Synthesis", "Evidence", "Contradictions", "Missing Evidence")
@@ -176,6 +178,54 @@ def _coverage_score(
     return round(cited / len(claims), 6)
 
 
+def _section_consistency_score(
+    parsed: ResearchOutput, failures: list[str]
+) -> float:
+    """Verdict-vs-sections consistency (Missing Evidence / Contradictions)."""
+    verdict = parsed.verdict
+    if verdict is None:
+        failures.append("section_consistency: missing or invalid verdict")
+        return 0.0
+    checks: list[tuple[bool, str]] = []
+    if verdict in (Verdict.PARTIALLY_ANSWERED, Verdict.INSUFFICIENT_EVIDENCE):
+        non_empty = bool(parsed.missing_evidence) and not parsed.missing_evidence_is_none
+        checks.append(
+            (
+                non_empty,
+                f"section_consistency: {verdict.value} requires non-empty "
+                "Missing Evidence",
+            )
+        )
+    elif verdict is Verdict.ANSWERED:
+        checks.append(
+            (
+                parsed.contradictions_is_none and not parsed.contradictions,
+                "section_consistency: ANSWERED requires Contradictions to be None.",
+            )
+        )
+        checks.append(
+            (
+                parsed.missing_evidence_is_none and not parsed.missing_evidence,
+                "section_consistency: ANSWERED requires Missing Evidence to be None.",
+            )
+        )
+    elif verdict is Verdict.CONFLICTING_SOURCES:
+        checks.append(
+            (
+                len(parsed.contradictions) >= 1,
+                "section_consistency: CONFLICTING_SOURCES requires non-empty "
+                "Contradictions",
+            )
+        )
+    passed_checks = 0
+    for ok, failure in checks:
+        if ok:
+            passed_checks += 1
+        else:
+            failures.append(failure)
+    return round(passed_checks / len(checks), 6) if checks else 1.0
+
+
 def score_output(parsed: ResearchOutput, task: ResearchTask) -> VerificationReport:
     """Score an already-parsed output against a task."""
     failures: list[str] = []
@@ -195,6 +245,7 @@ def score_output(parsed: ResearchOutput, task: ResearchTask) -> VerificationRepo
 
     contradiction_recall = _contradiction_score(parsed, task, failures)
     claim_citation_coverage = _coverage_score(parsed, task, task.source_ids, failures)
+    section_consistency = _section_consistency_score(parsed, failures)
 
     sub_scores = {
         "format_compliance": format_compliance,
@@ -203,8 +254,15 @@ def score_output(parsed: ResearchOutput, task: ResearchTask) -> VerificationRepo
         "verdict_accuracy": verdict_accuracy,
         "contradiction_recall": contradiction_recall,
         "claim_citation_coverage": claim_citation_coverage,
+        "section_consistency": section_consistency,
     }
     overall = round(sum(WEIGHTS[name] * value for name, value in sub_scores.items()), 6)
+    # Prevent inflated scores: a wrong verdict can never exceed 0.50,
+    # and fabricated citations cap the score at 0.40.
+    if verdict_accuracy < 1.0:
+        overall = min(overall, 0.50)
+    if citation_validity < 1.0:
+        overall = min(overall, 0.40)
     passed = all(value == 1.0 for value in sub_scores.values())
     return VerificationReport(
         task_id=task.task_id,

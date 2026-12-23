@@ -5,6 +5,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+import pytest
 import yaml
 
 from data.prepare_corpus import main as prepare_main
@@ -20,6 +21,7 @@ from training.export_gguf import (
 )
 from training.grpo_reward import (
     build_grpo_dataset_records,
+    format_and_structure_reward,
     grounding_and_citation_reward,
     kurisu_combined_reward,
     verdict_and_contradiction_reward,
@@ -179,6 +181,20 @@ def test_grpo_reward_think_leakage_penalized_unless_stripped():
     assert stripped == 1.0
 
 
+def test_grpo_reward_section_consistency_propagates_to_format_and_combined():
+    task = answered_task()
+    inconsistent = perfect(task).replace(
+        "## Missing Evidence\nNone.",
+        "## Missing Evidence\n- Something is missing.",
+    )
+    format_reward = format_and_structure_reward([inconsistent], task=[task])[0]
+    combined = kurisu_combined_reward([inconsistent], task=[task])[0]
+    # Perfect format (1.0) but section_consistency 0.5 -> raw 0.8 -> signed 0.6.
+    assert format_reward == pytest.approx(0.6)
+    assert combined < 1.0
+    assert format_and_structure_reward([perfect(task)], task=[task]) == [1.0]
+
+
 def test_build_grpo_dataset_records():
     task = answered_task()
     rows = [
@@ -321,7 +337,7 @@ def test_export_gguf_dry_run(tmp_path, capsys):
 
 
 def test_modelfile_in_sync_with_system_prompt():
-    text = (ROOT / "packaging" / "Modelfile").read_text(encoding="utf-8")
+    text = (ROOT / "release" / "Modelfile").read_text(encoding="utf-8")
     assert text == render_modelfile()
     assert SYSTEM_PROMPT.strip() in text
     assert "FROM ./Kurisu-4B-Research.Q4_K_M.gguf" in text

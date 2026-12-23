@@ -2,10 +2,12 @@
 
 import importlib.util
 import json
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 
+import pytest
 import yaml
 
 from data.audit_dataset import audit_dataset
@@ -15,8 +17,8 @@ from eval.run_benchmark import run_benchmark
 from eval.verifier import load_tasks
 from kurisu_research import cli as cli_module
 from kurisu_research.schema import ResearchTask, Verdict
-from packaging.render_cards import main as render_main
-from packaging.render_cards import render_model_card
+from release.render_cards import main as render_main
+from release.render_cards import render_model_card
 from training.sanitize import sanitize_tokenizer_config
 
 ROOT = Path(__file__).parent.parent
@@ -349,3 +351,25 @@ def test_render_model_card_no_runs_is_honest_placeholder():
     assert "TBD (run benchmark)" in card
     meta = _frontmatter(card)
     assert meta["tags"] == ["research", "citations", "rag", "grpo", "qwen", "gguf"]
+
+
+def test_pypi_packaging_is_not_shadowed_by_repo_root():
+    # Regression: a top-level packaging/ package in this repo shadowed
+    # PyPI's packaging (from packaging import version) and broke
+    # transformers imports. The cards code now lives in release/.
+    if importlib.util.find_spec("packaging") is None:
+        pytest.skip("PyPI packaging is not installed in this environment")
+    assert not (ROOT / "packaging").exists()
+    result = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import packaging.version; print(packaging.version.__file__)",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    resolved = str(Path(result.stdout.strip()))
+    assert "site-packages" in resolved.replace("\\", "/")

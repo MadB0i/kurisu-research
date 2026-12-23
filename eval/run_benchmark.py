@@ -46,6 +46,7 @@ SUBSCORES = (
     "verdict_accuracy",
     "contradiction_recall",
     "claim_citation_coverage",
+    "section_consistency",
 )
 
 
@@ -409,11 +410,15 @@ def _evaluate_task(
         _, _, think_unclosed = strip_think_blocks(raw_output)
         scored_output, think_chars = raw_output, 0
     report: VerificationReport = compute_reward(scored_output, task)
-    predicted = parse_output(scored_output).verdict
+    parsed = parse_output(scored_output)
+    predicted = parsed.verdict
     return {
         "task_id": task.task_id,
         "expected_verdict": task.expected_verdict.value if task.expected_verdict else None,
         "predicted_verdict": predicted.value if predicted is not None else "INVALID",
+        "evidence_count": len(parsed.evidence),
+        "has_contradictions": len(parsed.contradictions) > 0,
+        "contradictions_count": len(parsed.contradictions),
         "passed": report.passed,
         "reward": report.reward,
         "overall_score": report.overall_score,
@@ -480,6 +485,68 @@ def summarize_records(records: Sequence[Mapping[str, object]]) -> dict[str, obje
     trap_total = per_verdict_total[Verdict.INSUFFICIENT_EVIDENCE.value]
     trap_hits = confusion.get(Verdict.INSUFFICIENT_EVIDENCE.value, {})
     answered_total = per_verdict_total[Verdict.ANSWERED.value]
+
+    def _record_text(record: Mapping[str, object]) -> str:
+        for key in ("output", "raw_output", "text"):
+            value = record.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return ""
+
+    def _has_contradictions(record: Mapping[str, object]) -> bool:
+        explicit = record.get("has_contradictions")
+        if isinstance(explicit, bool):
+            return explicit
+        parsed_field = record.get("parsed")
+        if isinstance(parsed_field, Mapping):
+            items = parsed_field.get("contradictions")
+            if isinstance(items, list):
+                return len(items) > 0
+        direct = record.get("contradictions")
+        if isinstance(direct, list):
+            return len(direct) > 0
+        text = _record_text(record)
+        return bool(text) and len(parse_output(text).contradictions) > 0
+
+    def _evidence_count(record: Mapping[str, object]) -> int:
+        explicit = record.get("evidence_count")
+        if isinstance(explicit, int | float):
+            return int(explicit)
+        parsed_field = record.get("parsed")
+        if isinstance(parsed_field, Mapping):
+            evidence = parsed_field.get("evidence")
+            if isinstance(evidence, list):
+                return len(evidence)
+        text = _record_text(record)
+        return len(parse_output(text).evidence) if text else 0
+
+    conflict_label = Verdict.CONFLICTING_SOURCES.value
+    conflict_records = [
+        r for r in records if str(r.get("expected_verdict") or "") == conflict_label
+    ]
+    non_conflict_records = [
+        r for r in records if str(r.get("expected_verdict") or "") != conflict_label
+    ]
+    quoted_records = [r for r in records if _evidence_count(r) >= 1]
+
+    def _mean_score(subset: Sequence[Mapping[str, object]], name: str) -> float:
+        if not subset:
+            return 0.0
+        return round(sum(_score(r, name) for r in subset) / len(subset), 6)
+
+    contradiction_recall_on_conflicts = _mean_score(
+        conflict_records, "contradiction_recall"
+    )
+    contradiction_false_positive_rate = (
+        round(
+            sum(1 for r in non_conflict_records if _has_contradictions(r))
+            / len(non_conflict_records),
+            6,
+        )
+        if non_conflict_records
+        else 0.0
+    )
+    quote_grounding_on_quoted = _mean_score(quoted_records, "quote_grounding")
     mean_reward = round(sum(_float(r, "reward") for r in records) / total, 6) if total else 0.0
     pass_rate = (
         round(sum(1 for r in records if r.get("passed") is True) / total, 6) if total else 0.0
@@ -522,6 +589,12 @@ def summarize_records(records: Sequence[Mapping[str, object]]) -> dict[str, obje
         )
         if total
         else 0.0,
+        "contradiction_recall_on_conflicts": contradiction_recall_on_conflicts,
+        "conflict_task_count": len(conflict_records),
+        "contradiction_false_positive_rate": contradiction_false_positive_rate,
+        "non_conflict_task_count": len(non_conflict_records),
+        "quote_grounding_on_quoted": quote_grounding_on_quoted,
+        "quoted_task_count": len(quoted_records),
         "mean_latency_ms": round(sum(latencies) / total, 3) if total else 0.0,
         "p95_latency_ms": round(_percentile(latencies, 95), 3) if total else 0.0,
         "error_count": sum(1 for r in records if r.get("error")),
@@ -529,16 +602,25 @@ def summarize_records(records: Sequence[Mapping[str, object]]) -> dict[str, obje
 
 
 def _summary_markdown(summary: Mapping[str, object]) -> str:
+    conflict_n = summary.get("conflict_task_count", 0)
+    non_conflict_n = summary.get("non_conflict_task_count", 0)
+    quoted_n = summary.get("quoted_task_count", 0)
     lines = [
         "# Benchmark summary",
         "",
+        f"- **Strict Pass Rate: {float(summary['strict_pass_rate']):.6f}**",
         f"- Total: {summary['total']}",
         f"- Overall reward: {summary['overall_reward']:.6f}",
-        f"- Strict pass rate: {summary['strict_pass_rate']:.6f}",
         f"- Trap hallucination rate: {summary['trap_hallucination_rate']:.6f}",
         f"- False abstention rate: {summary['false_abstention_rate']:.6f}",
         f"- Fabricated citation rate: {summary['fabricated_citation_rate']:.6f}",
         f"- Unverified quote rate: {summary['unverified_quote_rate']:.6f}",
+        f"- Contradiction Recall (conflicts, N={conflict_n}): "
+        f"{float(summary.get('contradiction_recall_on_conflicts', 0.0)):.6f}",
+        f"- Contradiction False-Positive Rate (non-conflicts, N={non_conflict_n}): "
+        f"{float(summary.get('contradiction_false_positive_rate', 0.0)):.6f}",
+        f"- Quote Grounding (quoted, N={quoted_n}): "
+        f"{float(summary.get('quote_grounding_on_quoted', 0.0)):.6f}",
         f"- Mean latency (ms): {summary['mean_latency_ms']:.3f}",
         f"- p95 latency (ms): {summary['p95_latency_ms']:.3f}",
         f"- Errors: {summary['error_count']}",

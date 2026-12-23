@@ -125,7 +125,7 @@ python -m training.train_grpo --config configs/train_grpo.yaml \
   --sft-adapter outputs/sft/adapter --output-dir outputs/grpo --dry-run
 python -m training.export_gguf --adapter-dir outputs/grpo/adapter \
   --output-dir outputs/gguf --quants Q4_K_M Q5_K_M Q8_0 --dry-run
-ollama create kurisu-4b-research -f packaging/Modelfile
+ollama create kurisu-4b-research -f release/Modelfile
 ```
 
 GPU libraries (`torch`, `unsloth`, `trl`, `transformers`, `peft`) are
@@ -140,7 +140,7 @@ python -m eval.run_benchmark --input eval/gold_cases.jsonl \
   --model kurisu-4b-research --out-dir runs/gold
 
 # Local CLI with live citation/quote verification (needs a local server)
-ollama pull kurisu-4b-research  # or: ollama create kurisu-4b-research -f packaging/Modelfile
+ollama pull kurisu-4b-research  # or: ollama create kurisu-4b-research -f release/Modelfile
 kurisu-research --query "What do the sources say?" --sources notes.txt paper.md
 kurisu-research --query "Q?" --source-text "Inline evidence." --json
 
@@ -149,9 +149,9 @@ pip install -e ".[app]"
 python app/gradio_app.py
 
 # Render HF cards from real audit/benchmark JSON artifacts
-python -m packaging.render_cards --dataset-audit data/audit_report.json \
+python -m release.render_cards --dataset-audit data/audit_report.json \
   --benchmark-runs base=runs/base/summary.json sft=runs/sft/summary.json \
-  --out-dir packaging
+  --out-dir release
 ```
 
 End-to-end: prepare corpus → distill (verifier-gated) → zero-leakage

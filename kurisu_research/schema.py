@@ -131,6 +131,9 @@ class VerificationReport(BaseModel):
     verdict_accuracy: float = Field(ge=0.0, le=1.0)
     contradiction_recall: float = Field(ge=0.0, le=1.0)
     claim_citation_coverage: float = Field(ge=0.0, le=1.0)
+    # Default keeps older serialized reports loadable; the verifier
+    # always computes this explicitly.
+    section_consistency: float = Field(default=1.0, ge=0.0, le=1.0)
     overall_score: float = Field(ge=0.0, le=1.0)
     passed: bool
     failures: list[str] = Field(default_factory=list)
@@ -149,4 +152,5 @@ class VerificationReport(BaseModel):
             "verdict_accuracy": self.verdict_accuracy,
             "contradiction_recall": self.contradiction_recall,
             "claim_citation_coverage": self.claim_citation_coverage,
+            "section_consistency": self.section_consistency,
         }

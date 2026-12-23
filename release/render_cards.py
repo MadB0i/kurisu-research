@@ -1,7 +1,7 @@
 """Automated HF Dataset & Model Card renderers from real JSON artifacts.
 
-    python -m packaging.render_cards --dataset-audit audit_report.json
-    python -m packaging.render_cards \
+    python -m release.render_cards --dataset-audit audit_report.json
+    python -m release.render_cards \
         --benchmark-runs base=runs/base/summary.json sft=runs/sft/summary.json
 
 Dataset card: YAML frontmatter + exact split counts, verdict
@@ -150,7 +150,7 @@ def render_model_card(
         "Or from this repo:",
         "",
         "```bash",
-        "ollama create kurisu-4b-research -f packaging/Modelfile",
+        "ollama create kurisu-4b-research -f release/Modelfile",
         'kurisu-research --query "What do the sources say?" --sources notes.txt',
         "```",
         "",
@@ -215,7 +215,7 @@ def parse_runs_arg(values: Sequence[str]) -> dict[str, Path]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="packaging.render_cards",
+        prog="release.render_cards",
         description="Render HF dataset/model cards from audit + benchmark JSON.",
     )
     parser.add_argument("--dataset-audit", default=None, help="audit_report.json")
@@ -223,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--benchmark-runs", nargs="*", default=None,
         help="label=summary.json entries",
     )
-    parser.add_argument("--out-dir", default="packaging")
+    parser.add_argument("--out-dir", default="release")
     parser.add_argument("--dataset-out", default=None)
     parser.add_argument("--model-out", default=None)
     return parser

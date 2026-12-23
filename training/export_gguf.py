@@ -31,7 +31,7 @@ def render_modelfile(
     model_name: str = "Kurisu-4B-Research",
     quant: str = "Q4_K_M",
 ) -> str:
-    """Render packaging/Modelfile with the canonical Kurisu system prompt."""
+    """Render release/Modelfile with the canonical Kurisu system prompt."""
     system = SYSTEM_PROMPT.rstrip("\n")
     return (
         f"FROM ./{model_name}.{quant}.gguf\n"

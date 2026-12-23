@@ -20,8 +20,31 @@ from pathlib import Path
 from eval.run_benchmark import SUBSCORES
 
 _METRIC_ROWS: tuple[tuple[str, str], ...] = (
-    ("Overall Reward", "overall_reward"),
     ("Strict Pass Rate", "strict_pass_rate"),
+    ("Overall Reward", "overall_reward"),
+)
+
+# Conditional metrics are never diluted across non-applicable tasks;
+# each row shows its exact denominator (uniform N) or a denominator row.
+_CONDITIONAL_ROWS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "Contradiction Recall",
+        "contradiction_recall_on_conflicts",
+        "conflict_task_count",
+        "conflicts",
+    ),
+    (
+        "Contradiction False-Positive Rate",
+        "contradiction_false_positive_rate",
+        "non_conflict_task_count",
+        "non-conflicts",
+    ),
+    (
+        "Quote Grounding",
+        "quote_grounding_on_quoted",
+        "quoted_task_count",
+        "quoted",
+    ),
 )
 
 
@@ -91,6 +114,18 @@ def compare_runs(
     ):
         cells = " | ".join(f"{_metric(summaries[label], key):.6f}" for label in labels)
         lines.append(f"| {label_text} | {cells} |")
+    for label_text, key, count_key, denominator_word in _CONDITIONAL_ROWS:
+        cells = " | ".join(f"{_metric(summaries[label], key):.6f}" for label in labels)
+        counts = [
+            int(summaries[label].get(count_key, 0) or 0) for label in labels
+        ]
+        if len(set(counts)) == 1:
+            row_label = f"{label_text} ({denominator_word}, N={counts[0]})"
+            lines.append(f"| {row_label} | {cells} |")
+        else:
+            lines.append(f"| {label_text} ({denominator_word}) | {cells} |")
+            count_cells = " | ".join(str(c) for c in counts)
+            lines.append(f"| {label_text} Denominator ({denominator_word}) | {count_cells} |")
 
     predictions = {
         label: _load_predictions(Path(runs[label])) for label in labels

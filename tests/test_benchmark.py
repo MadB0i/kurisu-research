@@ -12,6 +12,8 @@ import pytest
 import eval.run_benchmark as benchmark_module
 from eval.compare_runs import compare_runs
 from eval.compare_runs import main as compare_main
+from eval.inspect_failures import build_failure_audit
+from eval.inspect_failures import main as inspect_main
 from eval.run_benchmark import (
     HFTransformersClient,
     UrllibBenchmarkClient,
@@ -19,6 +21,7 @@ from eval.run_benchmark import (
     create_hf_client,
     generation_kwargs,
     run_benchmark,
+    summarize_records,
 )
 from eval.run_benchmark import (
     main as benchmark_main,
@@ -231,6 +234,9 @@ def test_compare_runs_table_and_regression_diff(tmp_path):
     markdown = compare_runs({"base": run_a / "summary.json", "sft": run_b / "summary.json"}, out)
     assert out.exists()
     assert "| Overall Reward |" in markdown
+    assert markdown.index("| Strict Pass Rate |") < markdown.index("| Overall Reward |")
+    assert "Contradiction Recall (conflicts, N=0)" in markdown
+    assert "Contradiction False-Positive Rate (non-conflicts, N=3)" in markdown
     assert "| Trap Hallucination Rate |" in markdown
     assert "| Fabricated Citation Rate |" in markdown
     assert "## base -> sft" in markdown
@@ -509,3 +515,129 @@ def test_benchmark_main_hf_builds_client_via_factory(tmp_path, monkeypatch):
     assert summary["backend"] == "hf"
     assert summary["adapter_dir"] == "adapters/grpo"
     assert summary["strict_pass_rate"] == 1.0
+
+
+# ------------------------------------------- conditional metrics + audit
+
+
+def _record(task_id, expected, predicted, *, contradiction_recall=1.0,
+            quote=1.0, evidence_count=1, has_contradictions=False, output=""):
+    return {
+        "task_id": task_id,
+        "expected_verdict": expected,
+        "predicted_verdict": predicted,
+        "passed": expected == predicted,
+        "reward": 1.0,
+        "latency_ms": 1.0,
+        "evidence_count": evidence_count,
+        "has_contradictions": has_contradictions,
+        "output": output,
+        "scores": {
+            "contradiction_recall": contradiction_recall,
+            "quote_grounding": quote,
+            "citation_validity": 1.0,
+        },
+    }
+
+
+def test_conditional_metrics_use_exact_denominators():
+    records = [
+        _record("c1", "CONFLICTING_SOURCES", "CONFLICTING_SOURCES",
+                contradiction_recall=1.0, has_contradictions=True),
+        _record("c2", "CONFLICTING_SOURCES", "ANSWERED",
+                contradiction_recall=0.0),
+        _record("a1", "ANSWERED", "ANSWERED", has_contradictions=True),
+        _record("a2", "ANSWERED", "ANSWERED"),
+        _record("a3", "ANSWERED", "ANSWERED"),
+        _record("a4", "ANSWERED", "ANSWERED", quote=0.0, evidence_count=0),
+        _record("q1", "ANSWERED", "ANSWERED", quote=0.5),
+    ]
+    summary = summarize_records(records)
+    assert summary["conflict_task_count"] == 2
+    assert summary["contradiction_recall_on_conflicts"] == 0.5
+    # Non-conflicts only: a1 emitted contradictions, conflict tasks excluded.
+    assert summary["non_conflict_task_count"] == 5
+    assert summary["contradiction_false_positive_rate"] == 0.2
+    # Quoted only: 6 of 7 records have quotes; a4 (quote score 0) excluded.
+    quoted = [r for r in records if r["evidence_count"] >= 1]
+    assert summary["quoted_task_count"] == len(quoted)
+    expected_quote_mean = round(
+        sum(r["scores"]["quote_grounding"] for r in quoted) / len(quoted), 6
+    )
+    assert summary["quote_grounding_on_quoted"] == expected_quote_mean
+    # Legacy unverified rate still spans all records.
+    assert summary["unverified_quote_rate"] == 2 / 7 or \
+        summary["unverified_quote_rate"] == pytest.approx(2 / 7)
+
+
+def test_benchmark_summary_strict_pass_first_with_denominators(tmp_path):
+    tasks = load_tasks(SEED_PATH)[:4]
+    run_benchmark(tasks, FakeClient([perfect_output(t) for t in tasks]), tmp_path)
+    md = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert md.index("Strict Pass Rate") < md.index("Overall reward")
+    assert "Contradiction Recall (conflicts, N=" in md
+    assert "Contradiction False-Positive Rate (non-conflicts, N=" in md
+    assert "Quote Grounding (quoted, N=" in md
+
+
+def test_inspect_failures_rescore_uses_current_verifier(tmp_path):
+    answered = _simple_task(
+        "ans", "ANSWERED", "The appliance stores 48 terabytes.", "What?"
+    )
+    trap = _simple_task(
+        "trap", "INSUFFICIENT_EVIDENCE",
+        "The shield used an ablative material.", "Melting point?",
+    )
+    inconsistent = perfect_output(answered).replace(
+        "## Missing Evidence\nNone.",
+        "## Missing Evidence\n- Something unexplained.",
+    )
+    predictions = [
+        {
+            "task_id": "ans",
+            "expected_verdict": "ANSWERED",
+            "predicted_verdict": "ANSWERED",
+            "passed": True,
+            "failures": [],
+            "raw_output": inconsistent,
+            "output": inconsistent,
+        },
+        {
+            "task_id": "trap",
+            "expected_verdict": "INSUFFICIENT_EVIDENCE",
+            "predicted_verdict": "ANSWERED",
+            "passed": False,
+            "failures": ["verdict_mismatch:expected_INSUFFICIENT_EVIDENCE_got_ANSWERED"],
+            "raw_output": perfect_output(trap).replace(
+                "INSUFFICIENT_EVIDENCE", "ANSWERED"
+            ),
+            "output": perfect_output(trap),
+        },
+    ]
+    # Saved view: 'ans' looks like a pass; rescore exposes inconsistency.
+    saved = build_failure_audit(predictions, [answered, trap], rescore=False)
+    assert "## ANSWERED -> ANSWERED" not in saved
+    rescored = build_failure_audit(predictions, [answered, trap], rescore=True)
+    assert "## ANSWERED -> ANSWERED (N=1)" in rescored
+    assert "section_consistency" in rescored
+    assert "## INSUFFICIENT_EVIDENCE -> ANSWERED (N=1)" in rescored
+    assert "(general)" in rescored
+    assert "Something unexplained" in rescored
+
+    pred_path, task_path = tmp_path / "p.jsonl", tmp_path / "t.jsonl"
+    pred_path.write_text(
+        "".join(json.dumps(p) + "\n" for p in predictions), encoding="utf-8"
+    )
+    task_path.write_text(
+        "".join(
+            json.dumps(t.model_dump(mode="json")) + "\n" for t in (answered, trap)
+        ),
+        encoding="utf-8",
+    )
+    out_path = tmp_path / "audit.md"
+    code = inspect_main(
+        ["--predictions", str(pred_path), "--tasks", str(task_path),
+         "--rescore", "--out", str(out_path)]
+    )
+    assert code == 0
+    assert "section_consistency" in out_path.read_text(encoding="utf-8")

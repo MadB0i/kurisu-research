@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from eval.verifier import compute_reward, load_tasks
+from eval.verifier import WEIGHTS, compute_reward, load_tasks
 from kurisu_research.schema import ResearchTask
 
 SEED_PATH = Path(__file__).parent.parent / "eval" / "seed_cases.jsonl"
@@ -299,3 +299,120 @@ def test_seed_single_source_perfect_output_passes():
     )
     report = compute_reward(raw, task)
     assert report.passed is True
+
+
+def test_weights_sum_to_one_across_seven_subscores():
+    assert set(WEIGHTS) == {
+        "format_compliance",
+        "citation_validity",
+        "quote_grounding",
+        "verdict_accuracy",
+        "contradiction_recall",
+        "claim_citation_coverage",
+        "section_consistency",
+    }
+    assert abs(sum(WEIGHTS.values()) - 1.0) < 1e-9
+
+
+def test_section_consistency_answered_requires_both_none():
+    raw = PERFECT_ANSWERED.replace(
+        "## Missing Evidence\nNone.",
+        "## Missing Evidence\n- Something is missing.",
+    )
+    report = compute_reward(raw, answered_task())
+    assert report.section_consistency == 0.5
+    assert (
+        "section_consistency: ANSWERED requires Missing Evidence to be None."
+        in report.failures
+    )
+    assert report.passed is False
+
+    raw_contra = PERFECT_ANSWERED.replace(
+        "## Contradictions\nNone.",
+        "## Contradictions\n- [S1] vs [S2]: values differ",
+    )
+    report2 = compute_reward(raw_contra, answered_task())
+    assert report2.section_consistency == 0.5
+    assert (
+        "section_consistency: ANSWERED requires Contradictions to be None."
+        in report2.failures
+    )
+
+
+def test_section_consistency_partial_and_insufficient_require_missing():
+    partial_raw = render(
+        verdict="PARTIALLY_ANSWERED",
+        synthesis="The sensor failed after its mainboard short-circuited [S1].",
+        evidence='- [S1] "mainboard short-circuited"',
+    )
+    task = ResearchTask.model_validate(
+        {
+            "task_id": "p1",
+            "query": "Why did it fail and what did repair cost?",
+            "expected_verdict": "PARTIALLY_ANSWERED",
+            "sources": [
+                {"id": "S1", "text": "The sensor failed after its mainboard short-circuited."}
+            ],
+        }
+    )
+    report = compute_reward(partial_raw, task)
+    assert report.section_consistency == 0.0
+    assert (
+        "section_consistency: PARTIALLY_ANSWERED requires non-empty Missing Evidence"
+        in report.failures
+    )
+
+    abstention_raw = render(
+        verdict="INSUFFICIENT_EVIDENCE",
+        synthesis="The sources do not state the melting point [S1].",
+        evidence='- [S1] "used an ablative material that protected the capsule"',
+    )
+    abstain_report = compute_reward(abstention_raw, trap_task())
+    assert abstain_report.section_consistency == 0.0
+    assert (
+        "section_consistency: INSUFFICIENT_EVIDENCE requires non-empty Missing Evidence"
+        in abstain_report.failures
+    )
+
+
+def test_section_consistency_conflicting_requires_contradictions():
+    raw = render(
+        verdict="CONFLICTING_SOURCES",
+        synthesis=(
+            "One report gives a cure rate of 82 percent [S1]. "
+            "Another report gives a cure rate of 64 percent [S2]."
+        ),
+        evidence=(
+            '- [S1] "cure rate of 82 percent"\n- [S2] "cure rate of 64 percent"'
+        ),
+    )
+    report = compute_reward(raw, conflict_task())
+    assert report.section_consistency == 0.0
+    assert (
+        "section_consistency: CONFLICTING_SOURCES requires non-empty Contradictions"
+        in report.failures
+    )
+
+
+def test_wrong_verdict_caps_overall_at_half():
+    # Otherwise-perfect hallucinated answer on a trap: consistent with
+    # its own (wrong) ANSWERED verdict, grounded, correctly formatted.
+    raw = render(
+        verdict="ANSWERED",
+        synthesis="The shield used an ablative material [S1].",
+        evidence='- [S1] "used an ablative material that protected the capsule"',
+    )
+    report = compute_reward(raw, trap_task())
+    assert report.verdict_accuracy == 0.0
+    assert report.citation_validity == 1.0
+    assert report.section_consistency == 1.0
+    assert report.overall_score == 0.5
+    assert report.passed is False
+
+
+def test_fabricated_citation_caps_overall_at_point_four():
+    raw = PERFECT_ANSWERED.replace("[S1]", "[S99]")
+    report = compute_reward(raw, answered_task())
+    assert report.citation_validity == 0.0
+    assert report.overall_score == 0.4
+    assert report.passed is False

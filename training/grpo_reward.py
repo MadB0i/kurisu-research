@@ -133,7 +133,10 @@ def _components(
         return -1.0, -1.0, -1.0, think_leaked
     predicted = parse_output(scored_text).verdict
 
-    format_component = _to_signed(report.format_compliance)
+    # Format reward explicitly includes section_consistency so GRPO
+    # cannot game verdict headers with inconsistent sections.
+    format_raw = 0.6 * report.format_compliance + 0.4 * report.section_consistency
+    format_component = _to_signed(format_raw)
 
     grounding_raw = (
         0.35 * report.citation_validity
@@ -217,7 +220,7 @@ def format_and_structure_reward(
     enable_thinking: bool = False,
     **kwargs: Any,
 ) -> list[float]:
-    """Reward for the 5-section contract format (mapped format_compliance)."""
+    """Format + section-consistency reward (mapped, signed)."""
     return _reward_list(
         completions,
         kwargs,

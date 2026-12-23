@@ -40,7 +40,7 @@ app = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["kurisu_research", "eval", "data", "training", "packaging"]
+packages = ["kurisu_research", "eval", "data", "training", "release"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
