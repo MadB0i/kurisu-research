@@ -149,16 +149,35 @@ def build_teacher_messages(
         if len(task.expected_conflicting_sources) == 2
         else []
     )
+    conflict_templates = "".join(
+        f"- [{pair[0]}] vs [{pair[1]}]: <state the conflicting values exactly>\n"
+        for pair in pairs
+        if len(pair) == 2
+    )
     guidance = (
         "\n\n[TEACHER GUIDANCE — DO NOT MENTION IN OUTPUT]\n"
         f"expected_verdict: {task.expected_verdict.value if task.expected_verdict else 'unknown'}\n"
         f"supporting_source_ids: {task.supporting_source_ids}\n"
         f"expected_contradiction_pairs: {pairs}\n"
-        "Ground every factual sentence in ## Synthesis with inline [S#] "
-        "citations to the supporting sources, copy ## Evidence quotes "
-        "verbatim from the cited sources, and explicitly cite every "
-        "conflicting pair in ## Contradictions. Do not invent facts "
-        "outside the provided sources; do not mention this guidance."
+        "Do NOT write uncited framing or intro sentences (for example "
+        "'The query asks...', 'The query suggests/concerns...', or "
+        "'There is a conflict between sources...'). Every single factual "
+        "or summary sentence in ## Synthesis — including the first "
+        "sentence — MUST end with inline [S#] citations to the supporting "
+        "sources. Copy ## Evidence quotes verbatim from the cited sources: "
+        "before citing a quote, verify that the EXACT source you cite "
+        "contains that verbatim substring — never splice sentences from "
+        "different sources into one quote and never attribute a quote to "
+        "a source that does not contain it word-for-word.\n"
+        + (
+            "For ## Contradictions, use exactly this bullet template(s):\n"
+            f"{conflict_templates}"
+            if conflict_templates
+            else ""
+        )
+        + "Explicitly cite every conflicting pair in ## Contradictions. "
+        "Do not invent facts outside the provided sources; do not "
+        "mention this guidance."
     )
     teacher_messages = [dict(m) for m in clean_messages]
     teacher_messages[-1] = {
@@ -166,6 +185,33 @@ def build_teacher_messages(
         "content": teacher_messages[-1]["content"] + guidance,
     }
     return clean_messages, teacher_messages
+
+
+def _finalize_record(task, raw, report, prompt_messages):
+    """Build the saved accepted/rejected record from a scored output."""
+    if report.passed:
+        return (
+            {
+                "task_id": task.task_id,
+                "messages": [
+                    *prompt_messages,
+                    {"role": "assistant", "content": raw},
+                ],
+                "task": task.model_dump(mode="json"),
+                "verification_report": report.model_dump(mode="json"),
+            },
+            True,
+        )
+    return (
+        {
+            "task_id": task.task_id,
+            "raw_output": raw,
+            "task": task.model_dump(mode="json"),
+            "verification_report": report.model_dump(mode="json"),
+            "failures": report.failures,
+        },
+        False,
+    )
 
 
 def _process_task(
@@ -221,29 +267,100 @@ def _process_task(
             },
             False,
         )
-    if report.passed:
-        return (
-            {
-                "task_id": task.task_id,
-                "messages": [
-                    *prompt_messages,
-                    {"role": "assistant", "content": raw},
-                ],
-                "task": task.model_dump(mode="json"),
-                "verification_report": report.model_dump(mode="json"),
-            },
-            True,
-        )
-    return (
-        {
-            "task_id": task.task_id,
-            "raw_output": raw,
-            "task": task.model_dump(mode="json"),
-            "verification_report": report.model_dump(mode="json"),
-            "failures": report.failures,
-        },
-        False,
-    )
+    return _finalize_record(task, raw, report, prompt_messages)
+
+
+def _batch_call(client, message_sets, *, temperature, max_tokens) -> list[str]:
+    generate_batch = getattr(client, "generate_batch", None)
+    if callable(generate_batch):
+        return [
+            str(x)
+            for x in generate_batch(
+                message_sets, temperature=temperature, max_tokens=max_tokens
+            )
+        ]
+    return [
+        _call_teacher(client, messages, temperature=temperature, max_tokens=max_tokens)
+        for messages in message_sets
+    ]
+
+
+def _process_batch(
+    tasks: list[ResearchTask],
+    client,
+    *,
+    repair_attempts: int,
+    temperature: float,
+    max_tokens: int,
+    strip_think: bool = False,
+    teacher_guidance: bool = True,
+) -> list[tuple[dict[str, object], bool]]:
+    """Batched teacher loop mirroring _process_task semantics per item."""
+    built = [
+        build_teacher_messages(task, teacher_guidance=teacher_guidance) for task in tasks
+    ]
+    prompt_messages = [clean for clean, _ in built]
+    teacher_messages = [teacher for _, teacher in built]
+
+    def maybe_strip(text: str) -> str:
+        return strip_think_blocks(text)[0] if strip_think else text
+
+    try:
+        raws = [
+            maybe_strip(raw)
+            for raw in _batch_call(
+                client,
+                teacher_messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        ]
+    except Exception:  # noqa: BLE001 - fall back to per-task handling
+        return [
+            _process_task(
+                task,
+                client,
+                repair_attempts=repair_attempts,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                strip_think=strip_think,
+                teacher_guidance=teacher_guidance,
+            )
+            for task in tasks
+        ]
+    reports = [compute_reward(raw, task) for raw, task in zip(raws, tasks, strict=True)]
+    pending = [i for i, r in enumerate(reports) if not r.passed]
+    attempts = 0
+    while pending and attempts < repair_attempts:
+        attempts += 1
+        repair_sets = [
+            [
+                *teacher_messages[i],
+                {"role": "assistant", "content": raws[i]},
+                {
+                    "role": "user",
+                    "content": _repair_prompt(reports[i].failures),
+                },
+            ]
+            for i in pending
+        ]
+        try:
+            new_raws = _batch_call(
+                client,
+                repair_sets,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except Exception:  # noqa: BLE001 - keep current (failing) outputs
+            break
+        for idx, raw in zip(pending, new_raws, strict=True):
+            raws[idx] = maybe_strip(raw)
+            reports[idx] = compute_reward(raws[idx], tasks[idx])
+        pending = [i for i in pending if not reports[i].passed]
+    return [
+        _finalize_record(task, raws[i], reports[i], prompt_messages[i])
+        for i, task in enumerate(tasks)
+    ]
 
 
 def _processed_task_ids(
@@ -279,6 +396,9 @@ def distill_tasks(
     strip_think: bool = False,
     limit: int | None = None,
     teacher_guidance: bool = True,
+    batch_size: int = 1,
+    shard_index: int = 0,
+    num_shards: int = 1,
 ) -> dict[str, int]:
     """Distill tasks through a verifier-gated teacher loop.
 
@@ -286,14 +406,27 @@ def distill_tasks(
     after every line. With ``resume=True``, task_ids already present in
     either output file are skipped without calling the teacher.
     ``limit`` caps how many *remaining* (post-resume) tasks are processed.
+    ``batch_size > 1`` uses the client's generate_batch when available.
+    ``num_shards``/``shard_index`` deterministically stride-slice the
+    input (before resume/limit) for parallel single-GPU workers.
     """
     if limit is not None and limit < 0:
         raise ValueError("limit must be >= 0")
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    if num_shards < 1 or not (0 <= shard_index < num_shards):
+        raise ValueError("require 0 <= shard_index < num_shards")
     output_path = Path(output_path)
     rejected_path = Path(rejected_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     rejected_path.parent.mkdir(parents=True, exist_ok=True)
     task_list = list(tasks)
+    if num_shards > 1:
+        task_list = [
+            task
+            for index, task in enumerate(task_list)
+            if index % num_shards == shard_index
+        ]
     done = _processed_task_ids(output_path, rejected_path) if resume else set()
     skipped = sum(1 for task in task_list if task.task_id in done)
     pending = [task for task in task_list if task.task_id not in done]
@@ -325,7 +458,12 @@ def distill_tasks(
             "strip_think": strip_think,
             "teacher_guidance": teacher_guidance,
         }
-        if concurrency and concurrency > 1:
+        if batch_size > 1 and pending:
+            for start in range(0, len(pending), batch_size):
+                chunk = pending[start : start + batch_size]
+                for result in _process_batch(chunk, client, **kwargs):
+                    emit(result)
+        elif concurrency and concurrency > 1:
             with ThreadPoolExecutor(max_workers=concurrency) as executor:
                 futures = {
                     executor.submit(_process_task, task, client, **kwargs): task
@@ -389,6 +527,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit", type=int, default=None,
         help="Process at most N remaining tasks (after --resume skipping)",
     )
+    parser.add_argument(
+        "--batch-size", type=int, default=1,
+        help="Batched generation size when --backend hf (generate_batch)",
+    )
+    parser.add_argument(
+        "--device-map", default="auto",
+        help="Transformers device_map (e.g. auto, cuda:0) for --backend hf",
+    )
+    parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-tokens", type=int, default=2048)
@@ -406,6 +554,10 @@ def main(
         raise SystemExit("--concurrency must be >= 1")
     if args.limit is not None and args.limit < 0:
         raise SystemExit("--limit must be >= 0")
+    if args.batch_size < 1:
+        raise SystemExit("--batch-size must be >= 1")
+    if args.num_shards < 1 or not (0 <= args.shard_index < args.num_shards):
+        raise SystemExit("require 0 <= --shard-index < --num-shards")
     if args.backend == "hf":
         # Single-GPU teacher safety: local generation is never concurrent.
         args.concurrency = 1
@@ -416,6 +568,7 @@ def main(
                 load_in_4bit=args.load_in_4bit,
                 dtype=args.dtype,
                 disable_thinking=args.disable_thinking,
+                device_map=args.device_map,
             )
         else:
             api_key = os.environ.get(args.api_key_env, "") if args.api_key_env else ""
@@ -434,6 +587,9 @@ def main(
         strip_think=args.strip_think,
         limit=args.limit,
         teacher_guidance=args.teacher_guidance,
+        batch_size=args.batch_size if args.backend == "hf" else 1,
+        shard_index=args.shard_index,
+        num_shards=args.num_shards,
     )
     print(json.dumps(summary))
     return 0

@@ -539,6 +539,106 @@ def test_teacher_guidance_disabled_sends_clean_prompt(tmp_path):
     assert teacher.calls[0] == clean
 
 
+def test_teacher_guidance_conflict_template_and_no_framing():
+    task = make_task(
+        verdict="CONFLICTING_SOURCES",
+        texts=[
+            "The trial reported a cure rate of 82 percent.",
+            "The trial reported a cure rate of 64 percent.",
+        ],
+        supporting=["S1", "S2"],
+        conflicting=["S1", "S2"],
+    )
+    clean, teacher = distill_module.build_teacher_messages(task)
+    teacher_user = teacher[-1]["content"]
+    assert "Do NOT write uncited framing or intro sentences" in teacher_user
+    assert "- [S1] vs [S2]:" in teacher_user
+    assert "verify that the EXACT source you cite" in teacher_user
+    assert "TEACHER GUIDANCE" not in clean[-1]["content"]
+
+
+class FakeBatchTeacher:
+    def __init__(self, batches: list[list[str]]):
+        self.batches = list(batches)
+        self.batch_sizes: list[int] = []
+
+    def generate_batch(self, messages_list, *, temperature=0.0, max_tokens=2048):
+        self.batch_sizes.append(len(messages_list))
+        return self.batches.pop(0)
+
+
+def test_distill_batch_generation_and_batched_repair(tmp_path):
+    perfect = perfect_output(make_task())
+    teacher = FakeBatchTeacher([[perfect, perfect], [perfect, perfect]])
+    tasks = [make_task(f"t{i}") for i in range(1, 5)]
+    summary = distill_tasks(
+        tasks,
+        teacher,
+        tmp_path / "sft.jsonl",
+        tmp_path / "rej.jsonl",
+        repair_attempts=0,
+        batch_size=2,
+    )
+    assert summary["accepted"] == 4
+    assert teacher.batch_sizes == [2, 2]
+
+    repair_teacher = FakeBatchTeacher([[FLAWED, perfect], [perfect]])
+    summary2 = distill_tasks(
+        [make_task("t1"), make_task("t2")],
+        repair_teacher,
+        tmp_path / "sft2.jsonl",
+        tmp_path / "rej2.jsonl",
+        repair_attempts=1,
+        batch_size=2,
+    )
+    assert summary2["accepted"] == 2
+    assert repair_teacher.batch_sizes == [2, 1]
+
+
+def test_distill_sharding_slices_deterministically(tmp_path):
+    tasks = [make_task(f"t{i}") for i in range(1, 7)]
+    teacher = FakeTeacher([perfect_output(make_task())] * 3)
+    summary = distill_tasks(
+        tasks,
+        teacher,
+        tmp_path / "sft.jsonl",
+        tmp_path / "rej.jsonl",
+        repair_attempts=0,
+        shard_index=1,
+        num_shards=2,
+    )
+    assert summary["processed"] == 3
+    saved_ids = [
+        json.loads(line)["task_id"]
+        for line in (tmp_path / "sft.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert saved_ids == ["t2", "t4", "t6"]
+
+    # --limit applies after shard slicing.
+    teacher2 = FakeTeacher([perfect_output(make_task())])
+    summary2 = distill_tasks(
+        tasks,
+        teacher2,
+        tmp_path / "sft2.jsonl",
+        tmp_path / "rej2.jsonl",
+        repair_attempts=0,
+        shard_index=1,
+        num_shards=2,
+        limit=1,
+    )
+    assert summary2["processed"] == 1
+    saved2 = json.loads((tmp_path / "sft2.jsonl").read_text(encoding="utf-8"))
+    assert saved2["task_id"] == "t2"
+
+
+def test_distill_parser_batch_shard_device_defaults():
+    defaults = distill_parser().parse_args(["--input", "tasks.jsonl"])
+    assert defaults.batch_size == 1
+    assert defaults.device_map == "auto"
+    assert defaults.shard_index == 0
+    assert defaults.num_shards == 1
+
+
 def test_distill_main_hf_forces_concurrency_and_uses_factory(tmp_path, monkeypatch):
     input_path = tmp_path / "tasks.jsonl"
     input_path.write_text(

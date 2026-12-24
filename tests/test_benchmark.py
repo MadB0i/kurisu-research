@@ -397,6 +397,73 @@ def test_hf_client_sampling_kwargs():
     assert model.generate_kwargs["temperature"] == 0.7
 
 
+def test_hf_client_generate_batch_left_padding_and_cache_clear():
+    class BatchTensor(list):
+        @property
+        def shape(self):
+            return (len(self), len(self[0]) if self else 0)
+
+        def to(self, device):
+            return self
+
+    class BatchTokenizer:
+        pad_token_id = 0
+        eos_token_id = 1
+        padding_side = "right"
+
+        def apply_chat_template(
+            self, messages, tokenize=False, add_generation_prompt=False, **kwargs
+        ):
+            return "PROMPT"
+
+        def __call__(self, texts, return_tensors="pt", padding=True):
+            assert padding is True
+            return {
+                "input_ids": BatchTensor([[10, 11, 12], [0, 10, 11]]),
+                "attention_mask": BatchTensor([[1, 1, 1], [0, 1, 1]]),
+            }
+
+        def decode(self, token_ids, skip_special_tokens=True):
+            mapping = {(20, 21): "ANSWER-A", (22, 23): "ANSWER-B"}
+            return mapping.get(tuple(token_ids), "PROMPT-LEAK")
+
+    class BatchModel:
+        def __init__(self):
+            self.generate_kwargs = None
+
+        def generate(self, **kwargs):
+            self.generate_kwargs = kwargs
+            return BatchTensor([[10, 11, 12, 20, 21], [0, 10, 11, 22, 23]])
+
+    cache_calls: list[int] = []
+    fake_torch = types.SimpleNamespace(
+        no_grad=contextlib.nullcontext,
+        cuda=types.SimpleNamespace(empty_cache=lambda: cache_calls.append(1)),
+    )
+    tokenizer, model = BatchTokenizer(), BatchModel()
+    client = HFTransformersClient(
+        "fake-model",
+        tokenizer=tokenizer,
+        model=model,
+        device="cpu",
+        torch_module=fake_torch,
+    )
+    outputs = client.generate_batch(
+        [
+            [{"role": "user", "content": "hi A"}],
+            [{"role": "user", "content": "hi B"}],
+        ],
+        temperature=0.0,
+        max_tokens=16,
+    )
+    assert outputs == ["ANSWER-A", "ANSWER-B"]
+    assert tokenizer.padding_side == "left"
+    assert cache_calls == [1]
+    assert model.generate_kwargs is not None
+    assert model.generate_kwargs["do_sample"] is False
+    assert client.generate_batch([]) == []
+
+
 def test_create_hf_client_lazy_factory_with_mocked_modules(monkeypatch):
     calls: dict[str, object] = {}
 

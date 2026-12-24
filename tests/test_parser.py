@@ -148,3 +148,5 @@ def test_normalize_for_comparison():
     assert normalize_for_comparison("over 1 \u2013 5 years") == "over 1-5 years"
     assert normalize_for_comparison("over 1 \u20145 years") == "over 1-5 years"
     assert normalize_for_comparison("well - known") == "well - known"
+    # Case-insensitive: first-letter capitalization differences still match.
+    assert normalize_for_comparison("Both Corpora Span") == "both corpora span"

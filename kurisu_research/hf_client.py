@@ -48,6 +48,7 @@ class HFTransformersClient:
         dtype: str = "float16",
         disable_thinking: bool = True,
         device: str | None = None,
+        device_map: str | None = None,
         torch_module=None,
     ) -> None:
         self.model_id = model_id
@@ -56,6 +57,7 @@ class HFTransformersClient:
         self.dtype = dtype
         self.disable_thinking = disable_thinking
         self.device = device
+        self.device_map = device_map
         self._torch = torch_module
         self.last_generation_kwargs: dict[str, object] = {}
         if tokenizer is None or model is None:
@@ -66,10 +68,12 @@ class HFTransformersClient:
                 dtype=dtype,
                 disable_thinking=disable_thinking,
                 device=device,
+                device_map=device_map,
             )
             self.tokenizer = loaded.tokenizer
             self.model = loaded.model
             self.device = loaded.device
+            self.device_map = loaded.device_map
             self._torch = loaded._torch
             self.model_id = loaded.model_id
         else:
@@ -166,6 +170,63 @@ class HFTransformersClient:
         new_token_ids = outputs[0][input_len:]
         return str(self.tokenizer.decode(new_token_ids, skip_special_tokens=True))
 
+    def generate_batch(
+        self,
+        messages_list: Sequence[Sequence[Mapping[str, str]]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+    ) -> list[str]:
+        """Batched generation with left padding (one generate() per batch).
+
+        Decodes only newly generated tokens per row and clears the CUDA
+        cache after every batch so single-GPU VRAM stays bounded.
+        """
+        if not messages_list:
+            return []
+        try:
+            self.tokenizer.padding_side = "left"
+        except Exception:  # noqa: BLE001 - read-only tokenizer attrs in mocks
+            pass
+        pad_token_id = getattr(self.tokenizer, "pad_token_id", None)
+        if pad_token_id is None:
+            pad_token_id = getattr(self.tokenizer, "eos_token_id", None)
+            try:
+                self.tokenizer.pad_token_id = pad_token_id
+            except Exception:  # noqa: BLE001
+                pass
+        prompts = [self._render_prompt(messages) for messages in messages_list]
+        encoded = self.tokenizer(prompts, return_tensors="pt", padding=True)
+        if isinstance(encoded, Mapping):
+            input_ids = encoded["input_ids"]
+            attention_mask = encoded.get("attention_mask")
+        else:
+            input_ids = encoded.input_ids
+            attention_mask = getattr(encoded, "attention_mask", None)
+        shape = getattr(input_ids, "shape", None)
+        input_len = int(shape[1]) if shape is not None and len(shape) > 1 else len(input_ids[0])
+        if self.device is not None and hasattr(input_ids, "to"):
+            input_ids = input_ids.to(self.device)
+            if attention_mask is not None and hasattr(attention_mask, "to"):
+                attention_mask = attention_mask.to(self.device)
+        gen_kwargs = generation_kwargs(temperature, max_tokens, pad_token_id)
+        self.last_generation_kwargs = dict(gen_kwargs)
+        generate_kwargs: dict[str, object] = {"input_ids": input_ids, **gen_kwargs}
+        if attention_mask is not None:
+            generate_kwargs["attention_mask"] = attention_mask
+        try:
+            with self._no_grad():
+                outputs = self.model.generate(**generate_kwargs)
+        finally:
+            cuda = getattr(self._torch, "cuda", None) if self._torch is not None else None
+            empty_cache = getattr(cuda, "empty_cache", None)
+            if callable(empty_cache):
+                empty_cache()
+        return [
+            str(self.tokenizer.decode(row[input_len:], skip_special_tokens=True))
+            for row in outputs
+        ]
+
 
 def create_hf_client(
     model_id: str,
@@ -175,14 +236,23 @@ def create_hf_client(
     dtype: str = "float16",
     disable_thinking: bool = True,
     device: str | None = None,
+    device_map: str | None = None,
 ) -> HFTransformersClient:
-    """Load a local HF model (+ optional LoRA adapter). Lazy heavy imports."""
+    """Load a local HF model (+ optional LoRA adapter). Lazy heavy imports.
+
+    device_map="auto" shards one model across visible GPUs; pinning
+    device_map="cuda:0" plus CUDA_VISIBLE_DEVICES per worker gives
+    zero cross-GPU PCIe overhead on multi-GPU Kaggle instances.
+    """
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     resolved_device = device
     if resolved_device is None:
-        resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device_map and device_map != "auto":
+            resolved_device = device_map
+        else:
+            resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype_map = {
         "auto": "auto",
         "float16": torch.float16,
@@ -207,14 +277,16 @@ def create_hf_client(
         )
     else:
         model_kwargs["torch_dtype"] = torch_dtype
-    if resolved_device == "cuda":
+    if device_map is not None:
+        model_kwargs["device_map"] = device_map
+    elif resolved_device == "cuda" or resolved_device.startswith("cuda"):
         model_kwargs["device_map"] = "auto"
     model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
     if adapter_dir:
         from peft import PeftModel
 
         model = PeftModel.from_pretrained(model, adapter_dir)
-    if resolved_device != "cuda" and hasattr(model, "to"):
+    if resolved_device == "cpu" and hasattr(model, "to"):
         try:
             model.to(resolved_device)
         except Exception:  # noqa: BLE001 - mocked/lazy models may not support .to
@@ -237,5 +309,6 @@ def create_hf_client(
         dtype=dtype,
         disable_thinking=disable_thinking,
         device=resolved_device,
+        device_map=device_map,
         torch_module=torch,
     )

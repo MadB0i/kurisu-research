@@ -453,6 +453,44 @@ def test_quote_grounding_punctuation_variants_pass_but_paraphrase_fails():
     assert bad.passed is False
 
 
+def test_quote_grounding_case_only_passes_but_splice_still_fails():
+    case_task = ResearchTask.model_validate(
+        {
+            "task_id": "case-1",
+            "query": "How big is the dataset?",
+            "expected_verdict": "ANSWERED",
+            "sources": [
+                {
+                    "id": "S1",
+                    "text": "Both corpora span the same period and yield 100 documents.",
+                },
+                {
+                    "id": "S2",
+                    "text": "Actually, the task is a 31 categories classification task.",
+                },
+            ],
+        }
+    )
+    case_only = render(
+        verdict="ANSWERED",
+        synthesis="Both corpora yielded 100 documents [S1].",
+        evidence='- [S1] "both corpora span the same period"',
+    )
+    assert compute_reward(case_only, case_task).quote_grounding == 1.0
+
+    spliced = render(
+        verdict="ANSWERED",
+        synthesis="Both corpora yielded 100 documents [S1].",
+        evidence=(
+            '- [S1] "both corpora span the same period. '
+            'Actually, the task is a 31 categories classification task."'
+        ),
+    )
+    spliced_report = compute_reward(spliced, case_task)
+    assert spliced_report.quote_grounding == 0.0
+    assert spliced_report.passed is False
+
+
 def _partial_task() -> ResearchTask:
     return ResearchTask.model_validate(
         {

@@ -49,15 +49,20 @@ def normalize_for_comparison(text: str) -> str:
 
     Used solely for verbatim quote grounding: every quote character
     becomes a straight single quote (so inner double quotes escaped
-    as single quotes still match), dash variants become ``-``, and
-    spaces around dashes between digits are removed (``1 –5`` ->
-    ``1-5``). Words/punctuation are otherwise untouched, so paraphrases
-    still fail grounding.
+    as single quotes still match), dash variants become ``-``, spaces
+    around dashes between digits are removed (``1 –5`` -> ``1-5``),
+    and comparison is case-insensitive. Words/punctuation are
+    otherwise untouched, so paraphrases and spliced quotes from
+    other sources still fail grounding.
     """
     replaced = _DASH_CHARS_RE.sub("-", str(text))
     replaced = _DIGIT_DASH_RE.sub("-", replaced)
     replaced = _QUOTE_CHARS_RE.sub("'", replaced)
-    return re.sub(r"\s+", " ", replaced).strip()
+    # Case-insensitive comparison: a quote differing only by the
+    # capitalization of its first letter (a common extraction artifact)
+    # is still the verbatim text. Words must otherwise match exactly,
+    # so spliced/paraphrased quotes still fail.
+    return re.sub(r"\s+", " ", replaced).strip().casefold()
 
 
 def _is_none_body(body: str) -> bool:
