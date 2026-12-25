@@ -191,31 +191,82 @@ def run_sft_training(
     )
 
 
+def _render_prompt_completion(records, tokenizer):
+    """Render records as prompt/completion pairs for response-only loss.
+
+    Prompt = system+user turns (with generation prompt), completion =
+    the remaining assistant turn text. TRL masks prompt tokens when
+    completion/assistant-only loss is enabled.
+    """
+
+    def _prompt_text(messages):
+        try:
+            return str(
+                tokenizer.apply_chat_template(
+                    list(messages),
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+            )
+        except TypeError:
+            text = str(
+                tokenizer.apply_chat_template(
+                    list(messages),
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            )
+            return text.replace("<think>\n\n</think>", "").replace("<think></think>", "")
+
+    rendered = []
+    for record in records:
+        messages = list(record["messages"])
+        prompt = _prompt_text(messages[:-1])
+        full = _apply_chat_template(tokenizer, messages)
+        if full.startswith(prompt):
+            completion = full[len(prompt) :]
+        else:
+            completion = _apply_chat_template(tokenizer, messages[-1:])
+        rendered.append({"prompt": prompt, "completion": completion})
+    return rendered
+
+
 def _train_with_trl(model, tokenizer, config, train_records, val_records, output_dir):
     from datasets import Dataset
     from trl import SFTConfig, SFTTrainer
 
-    def _render(records):
-        return [
-            {"text": _apply_chat_template(tokenizer, list(r["messages"]))}
-            for r in records
-        ]
-
-    train_dataset = Dataset.from_list(_render(train_records))
-    eval_dataset = Dataset.from_list(_render(val_records))
-    training_args = SFTConfig(
-        output_dir=str(output_dir),
-        per_device_train_batch_size=int(config["per_device_train_batch_size"]),
-        gradient_accumulation_steps=int(config["gradient_accumulation_steps"]),
-        learning_rate=float(config["learning_rate"]),
-        num_train_epochs=int(config["num_train_epochs"]),
-        warmup_ratio=float(config["warmup_ratio"]),
-        lr_scheduler_type=str(config["lr_scheduler_type"]),
-        logging_steps=10,
-        save_strategy="epoch",
-        seed=int(config["seed"]),
-        assistant_only_loss=bool(config.get("train_on_responses_only", False)),
-    )
+    train_dataset = Dataset.from_list(_render_prompt_completion(train_records, tokenizer))
+    eval_dataset = Dataset.from_list(_render_prompt_completion(val_records, tokenizer))
+    base_kwargs = {
+        "output_dir": str(output_dir),
+        "per_device_train_batch_size": int(config["per_device_train_batch_size"]),
+        "gradient_accumulation_steps": int(config["gradient_accumulation_steps"]),
+        "learning_rate": float(config["learning_rate"]),
+        "num_train_epochs": int(config["num_train_epochs"]),
+        "warmup_ratio": float(config["warmup_ratio"]),
+        "lr_scheduler_type": str(config["lr_scheduler_type"]),
+        "logging_steps": 10,
+        "save_strategy": "epoch",
+        "seed": int(config["seed"]),
+        "gradient_checkpointing": True,
+    }
+    responses_only = bool(config.get("train_on_responses_only", False))
+    training_args = None
+    # TRL renamed assistant_only_loss -> completion_only_loss across
+    # versions; try the prompt/completion masking kwarg first.
+    masking_keys = ("completion_only_loss", "assistant_only_loss", None)
+    for key in masking_keys:
+        kwargs = dict(base_kwargs)
+        if key is not None and responses_only:
+            kwargs[key] = True
+        try:
+            training_args = SFTConfig(**kwargs)
+            break
+        except TypeError:
+            continue
+    if training_args is None:  # pragma: no cover - defensive
+        raise RuntimeError("could not construct SFTConfig with supported kwargs")
     trainer = SFTTrainer(
         model=model,
         args=training_args,

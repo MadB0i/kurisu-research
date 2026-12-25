@@ -27,8 +27,8 @@ from training.grpo_reward import (
     verdict_and_contradiction_reward,
 )
 from training.train_grpo import main as grpo_main
+from training.train_sft import _render_prompt_completion, normalize_extra_special_tokens
 from training.train_sft import main as sft_main
-from training.train_sft import normalize_extra_special_tokens
 
 ROOT = Path(__file__).parent.parent
 
@@ -344,6 +344,32 @@ def test_modelfile_in_sync_with_system_prompt():
     assert "PARAMETER temperature 0.1" in text
     assert "PARAMETER top_p 0.9" in text
     assert "PARAMETER num_ctx 8192" in text
+
+
+def test_render_prompt_completion_splits_assistant_turn():
+    class FakeTokenizer:
+        def apply_chat_template(
+            self, messages, tokenize=False, add_generation_prompt=False, **kwargs
+        ):
+            rendered = ";".join(
+                f"{m['role']}:{m['content']}" for m in messages
+            )
+            if add_generation_prompt:
+                rendered += ";assistant:"
+            return rendered
+
+    records = [
+        {
+            "messages": [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": "USR"},
+                {"role": "assistant", "content": "ANS"},
+            ]
+        }
+    ]
+    rendered = _render_prompt_completion(records, FakeTokenizer())
+    assert rendered[0]["prompt"] == "system:SYS;user:USR;assistant:"
+    assert rendered[0]["completion"] == "ANS"
 
 
 def test_normalize_extra_special_tokens_handles_lists():
