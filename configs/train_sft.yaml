@@ -1,4 +1,4 @@
-# Stage-1 SFT (QLoRA) for Kurisu-4B-Research. Kaggle/Colab T4/P100 friendly.
+# Stage-1 SFT (QLoRA / native bf16 via --bf16 --no-load-in-4bit) for Kurisu-4B-Research.
 base_model: "Qwen/Qwen3.5-4B"
 fallback_model: "Qwen/Qwen3-4B"
 enable_thinking: false
@@ -8,6 +8,8 @@ lora_r: 32
 lora_alpha: 64
 lora_dropout: 0.0
 target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+# Prevent LoRA from ever attaching to Qwen3.5 vision encoder layers.
+exclude_modules: ".*(visual|vision_tower|vision_model|mm_projector).*"
 learning_rate: 2.0e-4
 lr_scheduler_type: "cosine"
 warmup_ratio: 0.05

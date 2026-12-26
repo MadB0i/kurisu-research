@@ -275,17 +275,34 @@ def create_hf_client(
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
         )
-    else:
-        model_kwargs["torch_dtype"] = torch_dtype
+    elif torch_dtype != "auto":
+        model_kwargs["dtype"] = torch_dtype
     if device_map is not None:
         model_kwargs["device_map"] = device_map
     elif resolved_device == "cuda" or resolved_device.startswith("cuda"):
         model_kwargs["device_map"] = "auto"
-    model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
+    except TypeError as exc:
+        if "dtype" in model_kwargs and "unexpected keyword argument 'dtype'" in str(exc):
+            model_kwargs["torch_dtype"] = model_kwargs.pop("dtype")
+            model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
+        else:
+            raise
     if adapter_dir:
+        from pathlib import Path
+
         from peft import PeftModel
 
-        model = PeftModel.from_pretrained(model, adapter_dir)
+        resolved_adapter = str(adapter_dir)
+        candidate = Path(adapter_dir)
+        if (
+            candidate.is_dir()
+            and not (candidate / "adapter_config.json").exists()
+            and (candidate / "adapter" / "adapter_config.json").exists()
+        ):
+            resolved_adapter = str(candidate / "adapter")
+        model = PeftModel.from_pretrained(model, resolved_adapter)
     if resolved_device == "cpu" and hasattr(model, "to"):
         try:
             model.to(resolved_device)

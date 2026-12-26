@@ -518,8 +518,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="openai: HTTP client (default); hf: direct local Transformers",
     )
     parser.add_argument(
-        "--adapter-dir", default=None,
-        help="PEFT LoRA adapter dir for --backend hf",
+        "--adapter-dir",
+        "--adapter-path",
+        dest="adapter_dir",
+        default=None,
+        help="PEFT LoRA adapter dir for --backend hf (accepts --adapter-dir or --adapter-path)",
     )
     parser.add_argument(
         "--load-in-4bit", action="store_true",
